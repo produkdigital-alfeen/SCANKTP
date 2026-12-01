@@ -74,6 +74,10 @@
 
     /* Styling khusus saat mode Cetak Kartu (Print) */
     @media print {
+      body {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
       body * {
         visibility: hidden;
       }
@@ -707,7 +711,7 @@
           <!-- Preview Kartu ID Card -->
           <div class="lg:col-span-7 bg-slate-100 rounded-2xl p-4 sm:p-6 border border-slate-200">
             <p class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-3">Pratinjau Kartu Belanja / Anggota KDMP:</p>
-            <div id="cards-preview-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div id="cards-preview-grid" class="grid grid-cols-1 xl:grid-cols-2 justify-items-center gap-4">
               <div class="col-span-full text-center py-12 text-slate-400 text-sm">
                 Centang nama anggota di sebelah kiri untuk melihat pratinjau kartu QR Code.
               </div>
@@ -1406,13 +1410,14 @@
       } catch (e) {
         const parts = String(decodedText || '').split('|');
         if (parts.length >= 2) {
+          const rawStatus = (parts[5] || '').trim().toUpperCase();
           parsed = {
             nik: parts[0].replace(/\D/g, ''),
             nama: parts[1],
             jk: parts[2] || 'LAKI-LAKI',
             alamat: parts[3] || '',
             kk: parts[4] || '',
-            status: parts[5] || 'Anggota'
+            status: rawStatus === 'U' || rawStatus.includes('UMUM') ? 'Masyarakat Umum' : 'Anggota'
           };
         } else {
           const cleanNik = String(decodedText || '').replace(/\D/g, '');
@@ -1420,116 +1425,126 @@
         }
       }
 
-      // Jika bukan QR Kartu KDMP yang valid, tampilkan tanda peringatan sebentar lalu lanjut scan
       if (!parsed || (!parsed.nik && !parsed.nama)) {
         playScanFeedbackSound(false);
         const invalidOverlay = document.getElementById('qr-invalid-overlay');
         if (invalidOverlay && !fromFile) {
           invalidOverlay.classList.remove('hidden');
-          lucide.createIcons();
           setTimeout(() => {
             invalidOverlay.classList.add('hidden');
             isProcessingScan = false;
           }, 1200);
         } else {
           isProcessingScan = false;
-          showToast('Format QR Code tidak dikenali sebagai Kartu KDMP.', 'error');
         }
+        showToast('QR Code tidak dikenali sebagai Kartu KDMP.', 'warning');
         return;
       }
 
-      const existing = parsed.nik ? masterAnggota.find(a => a.nik === String(parsed.nik).trim()) : null;
-      const personData = existing ? { ...parsed, ...existing } : parsed;
+      // Cari kecocokan di database lokal agar data No. KK & Status paling mutakhir ikut terisi
+      const existing = parsed.nik ? masterAnggota.find(a => a.nik === parsed.nik) : null;
+      const finalPerson = {
+        nik: parsed.nik || (existing ? existing.nik : ''),
+        kk: parsed.kk || (existing ? existing.kk : ''),
+        nama: (parsed.nama || (existing ? existing.nama : '')).toUpperCase(),
+        jk: parsed.jk || (existing ? existing.jk : 'LAKI-LAKI'),
+        alamat: (parsed.alamat || (existing ? existing.alamat : '')).toUpperCase(),
+        status: parsed.status || (existing ? existing.status : 'Anggota')
+      };
 
-      // BERIKAN TANDA BERHASIL TERDETEKSI (Suara Beep + Getar + Overlay Hijau + Nama)
       playScanFeedbackSound(true);
 
-      if (fromFile) {
-        selectPersonToForm(personData, 'Scan Foto QR');
+      if (!fromFile && isScanning) {
+        const successOverlay = document.getElementById('qr-success-overlay');
+        const detectedName = document.getElementById('qr-detected-name');
+        const detectedNik = document.getElementById('qr-detected-nik');
+        const viewport = document.getElementById('qr-viewport-container');
+
+        if (detectedName) detectedName.textContent = finalPerson.nama || 'TERDETEKSI';
+        if (detectedNik) detectedNik.textContent = finalPerson.nik ? `NIK: ${finalPerson.nik}` : '';
+        if (viewport) {
+          viewport.classList.remove('border-emerald-400/80');
+          viewport.classList.add('border-emerald-300', 'ring-4', 'ring-emerald-400/50');
+        }
+        if (successOverlay) {
+          successOverlay.classList.remove('hidden');
+          lucide.createIcons();
+        }
+
+        setTimeout(async () => {
+          await stopQrScanner();
+          selectPersonToForm(finalPerson, 'Scan Kartu QR');
+        }, 650);
+      } else {
+        selectPersonToForm(finalPerson, fromFile ? 'Scan Foto QR' : 'Scan Kartu QR');
         isProcessingScan = false;
-        return;
       }
-
-      const viewport = document.getElementById('qr-viewport-container');
-      const viewfinderOverlay = document.getElementById('qr-viewfinder-overlay');
-      const successOverlay = document.getElementById('qr-success-overlay');
-      const detectedNameEl = document.getElementById('qr-detected-name');
-      const detectedNikEl = document.getElementById('qr-detected-nik');
-
-      if (viewport) {
-        viewport.classList.remove('border-emerald-400/80');
-        viewport.classList.add('border-emerald-300', 'ring-4', 'ring-emerald-400/60');
-      }
-      if (viewfinderOverlay) viewfinderOverlay.classList.add('hidden');
-      if (detectedNameEl) detectedNameEl.textContent = personData.nama || 'Anggota Terdaftar';
-      if (detectedNikEl) detectedNikEl.textContent = personData.nik ? `NIK: ${personData.nik}` : '';
-      if (successOverlay) {
-        successOverlay.classList.remove('hidden');
-        lucide.createIcons();
-      }
-
-      // Tahan tanda konfirmasi selama 700ms agar terlihat jelas sebelum menutup kamera & mengisi form
-      setTimeout(() => {
-        stopQrScanner();
-        selectPersonToForm(personData, 'Scan QR Kartu');
-      }, 700);
     }
 
     // =========================================================================
-    // 7. TABEL DATABASE, CRUD ANGGOTA & PILIH BANYAK / SEMUA
+    // 7. MANAJEMEN DATABASE WARGA / ANGGOTA (CRUD & HAPUS MASSAL)
     // =========================================================================
+    let pendingDeleteNiks = [];
+
+    function getFilteredDatabaseList() {
+      const filterEl = document.getElementById('db-filter-input');
+      const query = filterEl ? filterEl.value.trim().toLowerCase() : '';
+      if (!query) return masterAnggota;
+
+      return masterAnggota.filter(p =>
+        (p.nama && p.nama.toLowerCase().includes(query)) ||
+        (p.nik && p.nik.includes(query)) ||
+        (p.kk && p.kk.includes(query)) ||
+        (p.alamat && p.alamat.toLowerCase().includes(query))
+      );
+    }
+
     function renderDatabaseTable() {
       const tbody = document.getElementById('database-table-body');
-      const filterEl = document.getElementById('db-filter-input');
       const countEl = document.getElementById('db-table-count');
+      if (countEl) countEl.textContent = masterAnggota.length;
       if (!tbody) return;
 
-      const q = (filterEl ? filterEl.value : '').trim().toLowerCase();
-      const filtered = masterAnggota.filter(a =>
-        !q ||
-        (a.nama && a.nama.toLowerCase().includes(q)) ||
-        (a.nik && a.nik.includes(q)) ||
-        (a.kk && a.kk.includes(q)) ||
-        (a.alamat && a.alamat.toLowerCase().includes(q))
-      );
-
-      if (countEl) countEl.textContent = masterAnggota.length;
+      const filtered = getFilteredDatabaseList();
 
       if (filtered.length === 0) {
         tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400">Tidak ada data warga/anggota yang cocok.</td></tr>`;
-        updateBulkDeleteBar();
+        updateBulkDeleteDbUI();
         return;
       }
 
-      tbody.innerHTML = filtered.slice(0, 300).map(a => {
-        const isChecked = selectedDbNiks.has(a.nik);
-        const isUmum = String(a.status || '').toLowerCase().includes('umum');
+      tbody.innerHTML = filtered.slice(0, 300).map(p => {
+        const isChecked = selectedDbNiks.has(p.nik);
+        const isUmum = String(p.status || '').toLowerCase().includes('umum');
+        const jkShort = String(p.jk || '').toUpperCase().startsWith('P') ? 'P' : 'L';
+        const safeNikAttr = escapeHtml(p.nik);
+
         return `
-          <tr class="hover:bg-slate-50/80 transition ${isChecked ? 'bg-rose-50/40' : ''}">
+          <tr class="hover:bg-slate-50 transition ${isChecked ? 'bg-rose-50/40' : ''}">
             <td class="py-3 px-4">
-              <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleSelectSingleDb('${escapeHtml(a.nik)}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500 cursor-pointer" />
+              <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleSelectDbRow('${safeNikAttr}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500 cursor-pointer" />
             </td>
             <td class="py-3 px-4 font-mono text-xs">
-              <div class="font-semibold text-slate-700">NIK: ${escapeHtml(a.nik || '-')}</div>
-              <div class="text-slate-400 text-[11px]">KK: ${escapeHtml(a.kk || '-')}</div>
+              <div class="font-semibold text-slate-700">NIK: ${safeNikAttr}</div>
+              ${p.kk ? `<div class="text-[11px] text-slate-400">KK: ${escapeHtml(p.kk)}</div>` : ''}
             </td>
-            <td class="py-3 px-4 font-bold text-slate-800 uppercase">${escapeHtml(a.nama)}</td>
-            <td class="py-3 px-4 text-xs font-semibold text-slate-600">${String(a.jk || '').startsWith('P') ? 'P' : 'L'}</td>
-            <td class="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">${escapeHtml(a.alamat)}</td>
+            <td class="py-3 px-4 font-bold text-slate-800 text-xs sm:text-sm">${escapeHtml(p.nama)}</td>
+            <td class="py-3 px-4 text-xs font-semibold text-slate-600">${jkShort}</td>
+            <td class="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">${escapeHtml(p.alamat)}</td>
             <td class="py-3 px-4">
-              <span class="px-2.5 py-1 rounded-full text-xs font-semibold ${isUmum ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}">
-                ${escapeHtml(a.status || 'Anggota')}
+              <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold ${isUmum ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}">
+                ${escapeHtml(p.status || 'Anggota')}
               </span>
             </td>
             <td class="py-3 px-4 text-right whitespace-nowrap">
               <div class="inline-flex items-center gap-1.5">
-                <button type="button" onclick='useAnggotaForKasir(${JSON.stringify(a).replace(/'/g, "&#39;")})' class="px-3 py-1.5 rounded-lg bg-kdmp-600 hover:bg-kdmp-700 text-white text-xs font-semibold transition">
+                <button type="button" onclick="useAnggotaForKasir('${safeNikAttr}')" class="px-3 py-1.5 rounded-lg bg-kdmp-600 hover:bg-kdmp-700 text-white text-xs font-semibold transition">
                   Input Belanja
                 </button>
-                <button type="button" onclick='openAnggotaModal(${JSON.stringify(a).replace(/'/g, "&#39;")})' title="Edit Data" class="p-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 transition">
+                <button type="button" onclick="openAnggotaModal('${safeNikAttr}')" class="p-1.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-700 border border-amber-200 transition" title="Edit Data">
                   <i data-lucide="pencil" class="w-4 h-4"></i>
                 </button>
-                <button type="button" onclick="promptDeleteAnggota('${escapeHtml(a.nik)}')" title="Hapus Data" class="p-1.5 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-700 transition">
+                <button type="button" onclick="promptDeleteAnggota('${safeNikAttr}')" class="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 transition" title="Hapus Data">
                   <i data-lucide="trash-2" class="w-4 h-4"></i>
                 </button>
               </div>
@@ -1538,67 +1553,93 @@
         `;
       }).join('');
 
-      updateBulkDeleteBar();
+      updateBulkDeleteDbUI();
       lucide.createIcons();
     }
 
-    function useAnggotaForKasir(person) {
+    function useAnggotaForKasir(nik) {
+      const person = masterAnggota.find(a => a.nik === nik);
+      if (!person) return;
       switchTab('kasir');
       selectPersonToForm(person, 'Database Anggota');
     }
 
-    function toggleSelectSingleDb(nik, checked) {
-      if (!nik) return;
-      if (checked) selectedDbNiks.add(nik);
-      else selectedDbNiks.delete(nik);
-      updateBulkDeleteBar();
+    function toggleSelectDbRow(nik, checked) {
+      if (checked) {
+        selectedDbNiks.add(nik);
+      } else {
+        selectedDbNiks.delete(nik);
+      }
+      updateBulkDeleteDbUI();
     }
 
     function toggleSelectAllDb(checked) {
-      const q = (document.getElementById('db-filter-input')?.value || '').trim().toLowerCase();
-      const filtered = masterAnggota.filter(a =>
-        !q ||
-        (a.nama && a.nama.toLowerCase().includes(q)) ||
-        (a.nik && a.nik.includes(q)) ||
-        (a.kk && a.kk.includes(q)) ||
-        (a.alamat && a.alamat.toLowerCase().includes(q))
-      ).slice(0, 300);
-
-      filtered.forEach(a => {
-        if (!a.nik) return;
-        if (checked) selectedDbNiks.add(a.nik);
-        else selectedDbNiks.delete(a.nik);
+      const filtered = getFilteredDatabaseList();
+      filtered.forEach(p => {
+        if (!p.nik) return;
+        if (checked) {
+          selectedDbNiks.add(p.nik);
+        } else {
+          selectedDbNiks.delete(p.nik);
+        }
       });
       renderDatabaseTable();
     }
 
-    function updateBulkDeleteBar() {
+    function updateBulkDeleteDbUI() {
       const btn = document.getElementById('btn-bulk-delete-db');
       const countSpan = document.getElementById('db-selected-count');
       const selectAllChk = document.getElementById('db-select-all-checkbox');
-      if (!btn || !countSpan) return;
 
-      countSpan.textContent = selectedDbNiks.size;
-      if (selectedDbNiks.size > 0) {
-        btn.classList.remove('hidden');
-        btn.classList.add('inline-flex');
-      } else {
-        btn.classList.add('hidden');
-        btn.classList.remove('inline-flex');
-        if (selectAllChk) selectAllChk.checked = false;
+      if (countSpan) countSpan.textContent = selectedDbNiks.size;
+      if (btn) {
+        if (selectedDbNiks.size > 0) {
+          btn.classList.remove('hidden');
+          btn.classList.add('inline-flex');
+        } else {
+          btn.classList.add('hidden');
+          btn.classList.remove('inline-flex');
+        }
+      }
+
+      if (selectAllChk) {
+        const filtered = getFilteredDatabaseList();
+        selectAllChk.checked = filtered.length > 0 && filtered.every(p => selectedDbNiks.has(p.nik));
       }
     }
 
-    function openAnggotaModal(person = null) {
-      const title = document.getElementById('modal-crud-title');
-      document.getElementById('crud-old-nik').value = person ? (person.nik || '') : '';
-      document.getElementById('crud-nik').value = person ? (person.nik || '') : '';
-      document.getElementById('crud-kk').value = person ? (person.kk || '') : '';
-      document.getElementById('crud-nama').value = person ? (person.nama || '') : '';
-      document.getElementById('crud-jk').value = person ? (normalizeGender(person.jk) || 'LAKI-LAKI') : 'LAKI-LAKI';
-      document.getElementById('crud-status').value = person && String(person.status || '').toLowerCase().includes('umum') ? 'Masyarakat Umum' : 'Anggota';
-      document.getElementById('crud-alamat').value = person ? (person.alamat || '') : '';
-      title.textContent = person ? 'Edit Data Warga / Anggota' : 'Tambah Data Warga / Anggota';
+    function openAnggotaModal(editNik = '') {
+      const titleEl = document.getElementById('modal-crud-title');
+      const oldNikEl = document.getElementById('crud-old-nik');
+      const nikEl = document.getElementById('crud-nik');
+      const kkEl = document.getElementById('crud-kk');
+      const namaEl = document.getElementById('crud-nama');
+      const jkEl = document.getElementById('crud-jk');
+      const statusEl = document.getElementById('crud-status');
+      const alamatEl = document.getElementById('crud-alamat');
+
+      if (editNik) {
+        const existing = masterAnggota.find(a => a.nik === editNik);
+        if (!existing) return;
+        titleEl.textContent = 'Ubah Data Warga / Anggota';
+        oldNikEl.value = existing.nik;
+        nikEl.value = existing.nik;
+        kkEl.value = existing.kk || '';
+        namaEl.value = existing.nama || '';
+        jkEl.value = normalizeGender(existing.jk) || 'LAKI-LAKI';
+        statusEl.value = String(existing.status || '').toLowerCase().includes('umum') ? 'Masyarakat Umum' : 'Anggota';
+        alamatEl.value = existing.alamat || '';
+      } else {
+        titleEl.textContent = 'Tambah Data Warga / Anggota';
+        oldNikEl.value = '';
+        nikEl.value = '';
+        kkEl.value = '';
+        namaEl.value = '';
+        jkEl.value = 'LAKI-LAKI';
+        statusEl.value = 'Anggota';
+        alamatEl.value = '';
+      }
+
       openModal('modal-anggota-crud');
     }
 
@@ -1613,16 +1654,29 @@
       const alamat = document.getElementById('crud-alamat').value.trim().toUpperCase();
 
       if (!nik || !nama || !alamat) {
-        showToast('NIK, Nama, dan Alamat wajib diisi.', 'error');
+        showToast('NIK, Nama Lengkap, dan Alamat wajib diisi.', 'warning');
+        return;
+      }
+
+      const duplicate = masterAnggota.find(a => a.nik === nik && a.nik !== oldNik);
+      if (duplicate) {
+        showToast(`NIK ${nik} sudah terdaftar atas nama ${duplicate.nama}.`, 'error');
         return;
       }
 
       const personObj = { nik, kk, nama, jk, alamat, status };
-      const targetSearchNik = oldNik || nik;
-      const idx = masterAnggota.findIndex(a => a.nik === targetSearchNik);
 
-      if (idx >= 0) {
-        masterAnggota[idx] = personObj;
+      if (oldNik) {
+        const idx = masterAnggota.findIndex(a => a.nik === oldNik);
+        if (idx >= 0) {
+          masterAnggota[idx] = personObj;
+        } else {
+          masterAnggota.unshift(personObj);
+        }
+        if (selectedCardNiks.has(oldNik) && oldNik !== nik) {
+          selectedCardNiks.delete(oldNik);
+          selectedCardNiks.add(nik);
+        }
       } else {
         masterAnggota.unshift(personObj);
       }
@@ -1630,106 +1684,124 @@
       saveLocalData();
       closeModal('modal-anggota-crud');
       refreshAllUI();
-      showToast(`Data ${nama} berhasil disimpan.`, 'success');
+      showToast(oldNik ? 'Data berhasil diperbarui.' : 'Warga/anggota baru berhasil ditambahkan.', 'success');
 
       if (gasWebAppUrl) {
         fetch(gasWebAppUrl, {
           method: 'POST',
-          body: JSON.stringify({ action: 'upsert_anggota', oldNik: targetSearchNik, data: personObj })
-        }).catch(err => console.warn('Gagal sync CRUD ke Sheets:', err));
+          body: JSON.stringify({
+            action: 'upsert_anggota',
+            oldNik: oldNik || nik,
+            data: personObj
+          })
+        }).catch(err => console.warn('Gagal sinkron CRUD anggota ke Sheets:', err));
       }
     }
 
-    let pendingDeleteNiks = [];
-
     function promptDeleteAnggota(nik) {
-      const person = masterAnggota.find(a => a.nik === nik);
-      if (!person) return;
+      const target = masterAnggota.find(a => a.nik === nik);
+      if (!target) return;
+
       pendingDeleteNiks = [nik];
-      document.getElementById('delete-target-name').textContent = person.nama;
-      document.getElementById('delete-target-nik').textContent = person.nik;
+      document.getElementById('delete-target-name').textContent = target.nama;
+      document.getElementById('delete-target-nik').textContent = target.nik;
       openModal('modal-delete-confirm');
     }
 
     function promptBulkDeleteAnggota() {
       if (selectedDbNiks.size === 0) return;
       pendingDeleteNiks = Array.from(selectedDbNiks);
-      document.getElementById('delete-target-name').textContent = `${pendingDeleteNiks.length} Data Terpilih`;
-      document.getElementById('delete-target-nik').textContent = pendingDeleteNiks.slice(0, 3).join(', ') + (pendingDeleteNiks.length > 3 ? '...' : '');
+      document.getElementById('delete-target-name').textContent = `${pendingDeleteNiks.length} data warga/anggota terpilih`;
+      document.getElementById('delete-target-nik').textContent = pendingDeleteNiks.slice(0, 3).join(', ') + (pendingDeleteNiks.length > 3 ? ', ...' : '');
       openModal('modal-delete-confirm');
     }
 
     async function confirmDeleteAnggota() {
       if (pendingDeleteNiks.length === 0) return;
-      const delSet = new Set(pendingDeleteNiks);
-      masterAnggota = masterAnggota.filter(a => !delSet.has(a.nik));
-      pendingDeleteNiks.forEach(n => {
-        selectedDbNiks.delete(n);
-        selectedCardNiks.delete(n);
+
+      const toDeleteSet = new Set(pendingDeleteNiks);
+      const deletedList = [...pendingDeleteNiks];
+
+      masterAnggota = masterAnggota.filter(a => !toDeleteSet.has(a.nik));
+      deletedList.forEach(nik => {
+        selectedDbNiks.delete(nik);
+        selectedCardNiks.delete(nik);
       });
 
+      pendingDeleteNiks = [];
       saveLocalData();
       closeModal('modal-delete-confirm');
       refreshAllUI();
-      showToast(`${pendingDeleteNiks.length} data berhasil dihapus.`, 'success');
+      showToast(`${deletedList.length} data berhasil dihapus.`, 'success');
 
       if (gasWebAppUrl) {
-        const payload = pendingDeleteNiks.length === 1
-          ? { action: 'delete_anggota', nik: pendingDeleteNiks[0] }
-          : { action: 'bulk_delete_anggota', niks: pendingDeleteNiks };
+        const payload = deletedList.length === 1
+          ? { action: 'delete_anggota', nik: deletedList[0] }
+          : { action: 'bulk_delete_anggota', niks: deletedList };
+
         fetch(gasWebAppUrl, {
           method: 'POST',
           body: JSON.stringify(payload)
-        }).catch(err => console.warn('Gagal hapus di Sheets:', err));
+        }).catch(err => console.warn('Gagal menghapus di Google Sheets:', err));
       }
-      pendingDeleteNiks = [];
     }
 
     // =========================================================================
-    // 8. CETAK KARTU QR ANGGOTA & MASYARAKAT UMUM (SOLUSI 2)
+    // 8. CETAK KARTU QR ANGGOTA / MASYARAKAT UMUM (SOLUSI 2)
     // =========================================================================
     function renderCardSelector() {
       const listEl = document.getElementById('card-selector-list');
       const searchEl = document.getElementById('card-search-input');
       if (!listEl) return;
 
-      const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
-      const filtered = masterAnggota.filter(a =>
-        !q ||
-        (a.nama && a.nama.toLowerCase().includes(q)) ||
-        (a.nik && a.nik.includes(q)) ||
-        (a.alamat && a.alamat.toLowerCase().includes(q))
-      ).slice(0, 100);
+      const query = searchEl ? searchEl.value.trim().toLowerCase() : '';
+      const filtered = masterAnggota.filter(p =>
+        !query ||
+        (p.nama && p.nama.toLowerCase().includes(query)) ||
+        (p.nik && p.nik.includes(query)) ||
+        (p.alamat && p.alamat.toLowerCase().includes(query))
+      );
 
       if (filtered.length === 0) {
-        listEl.innerHTML = `<div class="p-4 text-xs text-slate-400 text-center">Tidak ada data anggota tersedia.</div>`;
+        listEl.innerHTML = `<div class="p-6 text-center text-xs text-slate-400">Tidak ada data anggota tersedia.</div>`;
         return;
       }
 
-      listEl.innerHTML = filtered.map(a => {
-        const checked = selectedCardNiks.has(a.nik);
+      listEl.innerHTML = filtered.slice(0, 150).map(p => {
+        const checked = selectedCardNiks.has(p.nik);
+        const isUmum = String(p.status || '').toLowerCase().includes('umum');
+        const safeNik = escapeHtml(p.nik);
+
         return `
-          <label class="flex items-center gap-3 p-3 hover:bg-slate-50 cursor-pointer">
-            <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleCardSelection('${escapeHtml(a.nik)}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500" />
-            <div class="min-w-0 flex-1">
-              <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(a.nama)}</p>
-              <p class="text-[11px] font-mono text-slate-500">NIK: ${escapeHtml(a.nik)} • ${escapeHtml(a.status || 'Anggota')}</p>
+          <label class="p-3 flex items-center justify-between gap-2.5 hover:bg-slate-50 cursor-pointer transition">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleCardNik('${safeNik}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500" />
+              <div class="min-w-0">
+                <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(p.nama)}</p>
+                <p class="text-[11px] font-mono text-slate-500">NIK: ${safeNik}</p>
+              </div>
             </div>
+            <span class="px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${isUmum ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}">
+              ${isUmum ? 'Umum' : 'Anggota'}
+            </span>
           </label>
         `;
       }).join('');
     }
 
-    function toggleCardSelection(nik, checked) {
-      if (checked) selectedCardNiks.add(nik);
-      else selectedCardNiks.delete(nik);
+    function toggleCardNik(nik, checked) {
+      if (checked) {
+        selectedCardNiks.add(nik);
+      } else {
+        selectedCardNiks.delete(nik);
+      }
       renderCardsPreview();
     }
 
     function selectAllForCards() {
       selectedCardNiks.clear();
-      masterAnggota.slice(0, 8).forEach(a => {
-        if (a.nik) selectedCardNiks.add(a.nik);
+      masterAnggota.slice(0, 8).forEach(p => {
+        if (p.nik) selectedCardNiks.add(p.nik);
       });
       renderCardSelector();
       renderCardsPreview();
@@ -1743,19 +1815,19 @@
       const footerLabel = isUmum ? 'KARTU BELANJA MASYARAKAT UMUM' : 'KARTU ANGGOTA KOPERASI KDMP';
 
       return `
-        <div class="w-[325px] h-[205px] rounded-xl border-2 ${isUmum ? 'border-slate-700' : 'border-kdmp-700'} bg-white shadow-sm overflow-hidden flex flex-col justify-between select-none">
-          <div class="${headerBg} text-white px-3.5 py-2 flex items-center justify-between">
-            <div>
-              <p class="text-[10px] font-extrabold tracking-wide leading-tight uppercase">${titleLabel}</p>
-              <p class="text-[8px] text-white/80">Desa Tamanjaya • Kec. Gununghalu</p>
+        <div class="w-[330px] h-[208px] rounded-xl border-2 ${isUmum ? 'border-slate-700' : 'border-kdmp-700'} bg-white shadow-sm overflow-hidden flex flex-col justify-between select-none">
+          <div class="${headerBg} text-white px-3 py-1.5 flex items-center justify-between gap-2">
+            <div class="min-w-0">
+              <p class="text-[9.5px] font-extrabold tracking-wide leading-tight uppercase truncate">${titleLabel}</p>
+              <p class="text-[8px] text-white/80 leading-tight">Desa Tamanjaya • Kec. Gununghalu</p>
             </div>
-            <span class="px-2 py-0.5 rounded text-[8px] font-extrabold uppercase border ${badgeBg}">
+            <span class="px-2 py-0.5 rounded text-[8px] font-extrabold uppercase border shrink-0 ${badgeBg}">
               ${isUmum ? 'UMUM' : 'ANGGOTA'}
             </span>
           </div>
 
-          <div class="px-3.5 py-2 flex items-center gap-3 flex-1">
-            <div id="${qrDomId}" class="w-[88px] h-[88px] shrink-0 bg-white p-1 border border-slate-200 rounded-lg flex items-center justify-center"></div>
+          <div class="px-3 py-2 flex items-center gap-3 flex-1">
+            <div id="${qrDomId}" class="w-[126px] h-[126px] shrink-0 bg-white p-1.5 border border-slate-300 rounded-xl flex items-center justify-center"></div>
             <div class="min-w-0 flex-1 space-y-1">
               <p class="text-xs font-extrabold text-slate-900 uppercase leading-tight line-clamp-2">${escapeHtml(person.nama)}</p>
               <p class="text-[10px] font-mono font-bold text-slate-700">NIK: ${escapeHtml(person.nik)}</p>
@@ -1764,7 +1836,7 @@
             </div>
           </div>
 
-          <div class="px-3.5 py-1 bg-slate-100 border-t border-slate-200 flex items-center justify-between text-[8px] font-bold text-slate-600">
+          <div class="px-3 py-1 bg-slate-100 border-t border-slate-200 flex items-center justify-between text-[8px] font-bold text-slate-600">
             <span>${footerLabel}</span>
             <span>SCAN DI KASIR</span>
           </div>
@@ -1791,21 +1863,16 @@
       printArea.innerHTML = selectedPeople.map((p, idx) => buildCardHtml(p, `qr-print-${idx}`)).join('');
 
       selectedPeople.forEach((p, idx) => {
-        const qrPayload = JSON.stringify({
-          nik: p.nik,
-          kk: p.kk || '',
-          nama: p.nama,
-          jk: p.jk,
-          alamat: p.alamat,
-          status: p.status || 'Anggota'
-        });
+        const isUmum = String(p.status || '').toLowerCase().includes('umum');
+        const jkShort = String(p.jk || '').toUpperCase().startsWith('P') ? 'P' : 'L';
+        const qrPayload = `${p.nik || ''}|${p.nama || ''}|${jkShort}|${p.alamat || ''}|${p.kk || ''}|${isUmum ? 'U' : 'A'}`;
         const prevBox = document.getElementById(`qr-prev-${idx}`);
         const printBox = document.getElementById(`qr-print-${idx}`);
         if (prevBox && typeof QRCode !== 'undefined') {
-          new QRCode(prevBox, { text: qrPayload, width: 78, height: 78, correctLevel: QRCode.CorrectLevel.M });
+          new QRCode(prevBox, { text: qrPayload, width: 114, height: 114, correctLevel: QRCode.CorrectLevel.L });
         }
         if (printBox && typeof QRCode !== 'undefined') {
-          new QRCode(printBox, { text: qrPayload, width: 78, height: 78, correctLevel: QRCode.CorrectLevel.M });
+          new QRCode(printBox, { text: qrPayload, width: 114, height: 114, correctLevel: QRCode.CorrectLevel.L });
         }
       });
     }
