@@ -238,6 +238,7 @@
                 <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
                   <span id="camera-active-label">Arahkan kamera ke QR Kartu Anggota</span>
                   <div class="flex items-center gap-1.5">
+                    <button type="button" id="btn-toggle-torch" onclick="toggleCameraTorch()" class="hidden px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold">Senter</button>
                     <button type="button" id="btn-switch-camera" onclick="switchNextCamera()" class="hidden px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-semibold">Ganti Kamera</button>
                     <button type="button" onclick="stopQrScanner()" class="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold">Tutup</button>
                   </div>
@@ -856,6 +857,8 @@
     let selectedDbNiks = new Set();
     let html5QrCode = null;
     let isScanning = false;
+    let isProcessingScan = false;
+    let isTorchOn = false;
     let availableCameras = [];
     let currentCameraIndex = 0;
 
@@ -892,45 +895,857 @@
     }
 
     // =========================================================================
-    // 2. NAVIGASI TAB
+    // 6. SOLUSI 2: PEMINDAI QR CODE KAMERA & GALERI FOTO (HTML5-QRCODE TURBO)
     // =========================================================================
-    function switchTab(tabName) {
-      if (tabName !== 'kasir' && isScanning) {
+    function toggleQrScanner() {
+      if (isScanning) {
         stopQrScanner();
+      } else {
+        startQrScanner();
+      }
+    }
+
+    async function startQrScanner(cameraIdOverride = null) {
+      const wrapper = document.getElementById('qr-scanner-wrapper');
+      const btnLabel = document.getElementById('scanner-btn-label');
+      const helpBox = document.getElementById('camera-permission-help');
+      const errorDetail = document.getElementById('camera-error-detail');
+      const activeCamLabel = document.getElementById('camera-active-label');
+      const switchCamBtn = document.getElementById('btn-switch-camera');
+      const torchBtn = document.getElementById('btn-toggle-torch');
+
+      wrapper.classList.remove('hidden');
+      helpBox.classList.add('hidden');
+      torchBtn.classList.add('hidden');
+      isTorchOn = false;
+      isProcessingScan = false;
+      btnLabel.textContent = 'Membuka Kamera...';
+
+      // Cek apakah dibuka via protokol non-aman (file:// atau http:// non-localhost)
+      if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
+        helpBox.classList.remove('hidden');
+        errorDetail.textContent = 'Browser memblokir kamera karena halaman dibuka tanpa HTTPS (misalnya dibuka langsung dari file penyimpanan HP).';
+        btnLabel.textContent = 'Buka Kamera Scan QR';
+        lucide.createIcons();
+        return;
       }
 
-      document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
-      document.getElementById(`tab-${tabName}`).classList.remove('hidden');
+      // Inisialisasi instance dengan akselerasi hardware native BarcodeDetector & khusus QR_CODE saja
+      if (!html5QrCode) {
+        const formats = typeof Html5QrcodeSupportedFormats !== 'undefined'
+          ? [Html5QrcodeSupportedFormats.QR_CODE]
+          : undefined;
+        html5QrCode = new Html5Qrcode("qr-reader", {
+          formatsToSupport: formats,
+          useBarCodeDetectorIfSupported: true,
+          verbose: false
+        });
+      }
 
-      document.querySelectorAll('.tab-btn').forEach(btn => {
-        btn.classList.remove('bg-white', 'text-kdmp-900', 'shadow-sm', 'font-semibold');
-        btn.classList.add('text-emerald-100', 'hover:bg-white/10', 'font-medium');
+      // Konfigurasi FPS tinggi (25 FPS) + kotak pindai lebar + resolusi optimal agar fokus instan
+      const qrConfig = {
+        fps: 25,
+        qrbox: (viewfinderWidth, viewfinderHeight) => {
+          const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
+          const boxSize = Math.max(180, Math.floor(minEdge * 0.78));
+          return { width: boxSize, height: boxSize };
+        },
+        aspectRatio: 1.333333,
+        disableFlip: false,
+        videoConstraints: {
+          facingMode: "environment",
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          focusMode: { ideal: "continuous" }
+        }
+      };
+
+      const onScanSuccess = (decodedText) => {
+        if (isProcessingScan) return;
+        isProcessingScan = true;
+        handleQrDecoded(decodedText);
+      };
+      const onScanError = () => { /* Abaikan frame kosong */ };
+
+      try {
+        // 1. Langsung start kamera belakang tanpa menunggu getCameras() agar buka kamera jauh lebih cepat
+        const cameraTarget = cameraIdOverride ? cameraIdOverride : { facingMode: "environment" };
+        await html5QrCode.start(cameraTarget, qrConfig, onScanSuccess, onScanError);
+
+        isScanning = true;
+        btnLabel.textContent = 'Tutup Kamera QR';
+        activeCamLabel.textContent = 'Kamera Siap • Arahkan ke QR';
+
+        // 2. Cek dukungan senter (Torch) & daftar kamera di latar belakang (non-blocking)
+        setTimeout(async () => {
+          try {
+            const capabilities = html5QrCode.getRunningTrackCameraCapabilities();
+            if (capabilities && capabilities.torchFeature && capabilities.torchFeature().isSupported()) {
+              torchBtn.classList.remove('hidden');
+            }
+          } catch (e) { /* Abaikan jika perangkat tidak mendukung torch */ }
+
+          if (availableCameras.length === 0) {
+            try {
+              availableCameras = await Html5Qrcode.getCameras();
+              if (availableCameras.length > 1) {
+                switchCamBtn.classList.remove('hidden');
+              }
+            } catch (e) { /* Abaikan */ }
+          } else if (availableCameras.length > 1) {
+            switchCamBtn.classList.remove('hidden');
+          }
+        }, 150);
+
+      } catch (err) {
+        console.warn('Percobaan kamera utama gagal, mencoba fallback default:', err);
+        try {
+          await html5QrCode.start({ facingMode: "user" }, { fps: 20, qrbox: 220 }, onScanSuccess, onScanError);
+          isScanning = true;
+          btnLabel.textContent = 'Tutup Kamera QR';
+          activeCamLabel.textContent = 'Kamera Default Aktif';
+        } catch (fallbackErr) {
+          isScanning = false;
+          btnLabel.textContent = 'Buka Kamera Scan QR';
+          helpBox.classList.remove('hidden');
+          errorDetail.textContent = `Detail: ${fallbackErr?.message || fallbackErr || 'Izin kamera ditolak oleh browser.'}`;
+          lucide.createIcons();
+          showToast('Kamera tidak dapat diakses. Gunakan tombol Scan Foto QR atau aktifkan izin kamera.', 'error');
+        }
+      }
+    }
+
+    async function toggleCameraTorch() {
+      if (!html5QrCode || !isScanning) return;
+      const torchBtn = document.getElementById('btn-toggle-torch');
+      try {
+        const capabilities = html5QrCode.getRunningTrackCameraCapabilities();
+        if (capabilities && capabilities.torchFeature && capabilities.torchFeature().isSupported()) {
+          isTorchOn = !isTorchOn;
+          await capabilities.torchFeature().apply(isTorchOn);
+          torchBtn.textContent = isTorchOn ? 'Senter: ON' : 'Senter';
+          torchBtn.classList.toggle('bg-amber-500', isTorchOn);
+          torchBtn.classList.toggle('bg-amber-600', !isTorchOn);
+        }
+      } catch (e) {
+        showToast('Lampu flash tidak didukung pada lensa ini.', 'warning');
+      }
+    }
+
+    async function switchNextCamera() {
+      if (availableCameras.length <= 1) return;
+      currentCameraIndex = (currentCameraIndex + 1) % availableCameras.length;
+      const nextCam = availableCameras[currentCameraIndex];
+      if (html5QrCode && isScanning) {
+        await html5QrCode.stop();
+        isScanning = false;
+      }
+      await startQrScanner(nextCam.id);
+      document.getElementById('camera-active-label').textContent = `Aktif: ${nextCam.label || 'Kamera ' + (currentCameraIndex + 1)}`;
+    }
+
+    async function handleQrFileUpload(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+
+      try {
+        if (isScanning) {
+          await stopQrScanner();
+        }
+        if (!html5QrCode) {
+          html5QrCode = new Html5Qrcode("qr-reader");
+        }
+        showToast('Memindai QR Code dari gambar...', 'info');
+        const decodedText = await html5QrCode.scanFile(file, false);
+        handleQrDecoded(decodedText);
+      } catch (err) {
+        console.error('Gagal memindai QR dari file:', err);
+        showToast('QR Code tidak terbaca pada foto tersebut. Pastikan gambar jelas & tidak blur.', 'error');
+      } finally {
+        event.target.value = '';
+      }
+    }
+
+    async function stopQrScanner() {
+      const wrapper = document.getElementById('qr-scanner-wrapper');
+      const btnLabel = document.getElementById('scanner-btn-label');
+      const torchBtn = document.getElementById('btn-toggle-torch');
+
+      if (html5QrCode && isScanning) {
+        try {
+          await html5QrCode.stop();
+        } catch (e) {
+          console.warn('Error saat menghentikan kamera:', e);
+        }
+      }
+      isScanning = false;
+      isProcessingScan = false;
+      isTorchOn = false;
+      if (torchBtn) torchBtn.classList.add('hidden');
+      if (wrapper) wrapper.classList.add('hidden');
+      if (btnLabel) btnLabel.textContent = 'Buka Kamera Scan QR';
+    }
+
+    function handleQrDecoded(decodedText) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(decodedText);
+      } catch (e) {
+        // Jika QR hanya berisi string NIK atau format pipe NIK|NAMA|JK|ALAMAT
+        const parts = String(decodedText || '').split('|');
+        if (parts.length >= 2) {
+          parsed = {
+            nik: parts[0].replace(/\D/g, ''),
+            nama: parts[1],
+            jk: parts[2] || 'LAKI-LAKI',
+            alamat: parts[3] || '',
+            kk: parts[4] || '',
+            status: parts[5] || 'Anggota'
+          };
+        } else {
+          const cleanNik = String(decodedText || '').replace(/\D/g, '');
+          if (cleanNik) parsed = { nik: cleanNik };
+        }
+      }
+
+      if (!parsed || (!parsed.nik && !parsed.nama)) {
+        isProcessingScan = false;
+        showToast('Format QR Code tidak dikenali sebagai Kartu KDMP.', 'error');
+        return;
+      }
+
+      const existing = parsed.nik ? masterAnggota.find(a => a.nik === String(parsed.nik).trim()) : null;
+      const personData = existing ? { ...parsed, ...existing } : parsed;
+
+      stopQrScanner();
+      selectPersonToForm(personData, 'Scan QR Kartu');
+    }
+
+    // =========================================================================
+    // 7. TABEL DATABASE, CRUD ANGGOTA & PILIH BANYAK / SEMUA
+    // =========================================================================
+    function renderDatabaseTable() {
+      const tbody = document.getElementById('database-table-body');
+      const filterEl = document.getElementById('db-filter-input');
+      const countEl = document.getElementById('db-table-count');
+      if (!tbody) return;
+
+      const q = (filterEl ? filterEl.value : '').trim().toLowerCase();
+      const filtered = masterAnggota.filter(a =>
+        !q ||
+        (a.nama && a.nama.toLowerCase().includes(q)) ||
+        (a.nik && a.nik.includes(q)) ||
+        (a.kk && a.kk.includes(q)) ||
+        (a.alamat && a.alamat.toLowerCase().includes(q))
+      );
+
+      if (countEl) countEl.textContent = masterAnggota.length;
+
+      if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400">Tidak ada data warga/anggota yang cocok.</td></tr>`;
+        updateBulkDeleteBar();
+        return;
+      }
+
+      tbody.innerHTML = filtered.slice(0, 300).map(a => {
+        const isChecked = selectedDbNiks.has(a.nik);
+        const isUmum = String(a.status || '').toLowerCase().includes('umum');
+        return `
+          <tr class="hover:bg-slate-50/80 transition ${isChecked ? 'bg-rose-50/40' : ''}">
+            <td class="py-3 px-4">
+              <input type="checkbox" ${isChecked ? 'checked' : ''} onchange="toggleSelectSingleDb('${escapeHtml(a.nik)}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500 cursor-pointer" />
+            </td>
+            <td class="py-3 px-4 font-mono text-xs">
+              <div class="font-semibold text-slate-700">NIK: ${escapeHtml(a.nik || '-')}</div>
+              <div class="text-slate-400 text-[11px]">KK: ${escapeHtml(a.kk || '-')}</div>
+            </td>
+            <td class="py-3 px-4 font-bold text-slate-800 uppercase">${escapeHtml(a.nama)}</td>
+            <td class="py-3 px-4 text-xs font-semibold text-slate-600">${String(a.jk || '').startsWith('P') ? 'P' : 'L'}</td>
+            <td class="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">${escapeHtml(a.alamat)}</td>
+            <td class="py-3 px-4">
+              <span class="px-2.5 py-1 rounded-full text-xs font-semibold ${isUmum ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}">
+                ${escapeHtml(a.status || 'Anggota')}
+              </span>
+            </td>
+            <td class="py-3 px-4 text-right whitespace-nowrap">
+              <div class="inline-flex items-center gap-1.5">
+                <button type="button" onclick='useAnggotaForKasir(${JSON.stringify(a).replace(/'/g, "&#39;")})' class="px-3 py-1.5 rounded-lg bg-kdmp-600 hover:bg-kdmp-700 text-white text-xs font-semibold transition">
+                  Input Belanja
+                </button>
+                <button type="button" onclick='openAnggotaModal(${JSON.stringify(a).replace(/'/g, "&#39;")})' title="Edit Data" class="p-1.5 rounded-lg bg-amber-100 hover:bg-amber-200 text-amber-800 transition">
+                  <i data-lucide="pencil" class="w-4 h-4"></i>
+                </button>
+                <button type="button" onclick="promptDeleteAnggota('${escapeHtml(a.nik)}')" title="Hapus Data" class="p-1.5 rounded-lg bg-rose-100 hover:bg-rose-200 text-rose-700 transition">
+                  <i data-lucide="trash-2" class="w-4 h-4"></i>
+                </button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      updateBulkDeleteBar();
+      lucide.createIcons();
+    }
+
+    function useAnggotaForKasir(person) {
+      switchTab('kasir');
+      selectPersonToForm(person, 'Database Anggota');
+    }
+
+    function toggleSelectSingleDb(nik, checked) {
+      if (!nik) return;
+      if (checked) selectedDbNiks.add(nik);
+      else selectedDbNiks.delete(nik);
+      updateBulkDeleteBar();
+    }
+
+    function toggleSelectAllDb(checked) {
+      const q = (document.getElementById('db-filter-input')?.value || '').trim().toLowerCase();
+      const filtered = masterAnggota.filter(a =>
+        !q ||
+        (a.nama && a.nama.toLowerCase().includes(q)) ||
+        (a.nik && a.nik.includes(q)) ||
+        (a.kk && a.kk.includes(q)) ||
+        (a.alamat && a.alamat.toLowerCase().includes(q))
+      ).slice(0, 300);
+
+      filtered.forEach(a => {
+        if (!a.nik) return;
+        if (checked) selectedDbNiks.add(a.nik);
+        else selectedDbNiks.delete(a.nik);
+      });
+      renderDatabaseTable();
+    }
+
+    function updateBulkDeleteBar() {
+      const btn = document.getElementById('btn-bulk-delete-db');
+      const countSpan = document.getElementById('db-selected-count');
+      const selectAllChk = document.getElementById('db-select-all-checkbox');
+      if (!btn || !countSpan) return;
+
+      countSpan.textContent = selectedDbNiks.size;
+      if (selectedDbNiks.size > 0) {
+        btn.classList.remove('hidden');
+        btn.classList.add('inline-flex');
+      } else {
+        btn.classList.add('hidden');
+        btn.classList.remove('inline-flex');
+        if (selectAllChk) selectAllChk.checked = false;
+      }
+    }
+
+    function openAnggotaModal(person = null) {
+      const title = document.getElementById('modal-crud-title');
+      document.getElementById('crud-old-nik').value = person ? (person.nik || '') : '';
+      document.getElementById('crud-nik').value = person ? (person.nik || '') : '';
+      document.getElementById('crud-kk').value = person ? (person.kk || '') : '';
+      document.getElementById('crud-nama').value = person ? (person.nama || '') : '';
+      document.getElementById('crud-jk').value = person ? (normalizeGender(person.jk) || 'LAKI-LAKI') : 'LAKI-LAKI';
+      document.getElementById('crud-status').value = person && String(person.status || '').toLowerCase().includes('umum') ? 'Masyarakat Umum' : 'Anggota';
+      document.getElementById('crud-alamat').value = person ? (person.alamat || '') : '';
+      title.textContent = person ? 'Edit Data Warga / Anggota' : 'Tambah Data Warga / Anggota';
+      openModal('modal-anggota-crud');
+    }
+
+    async function handleSaveAnggotaCrud(event) {
+      event.preventDefault();
+      const oldNik = document.getElementById('crud-old-nik').value.trim();
+      const nik = document.getElementById('crud-nik').value.trim();
+      const kk = document.getElementById('crud-kk').value.trim();
+      const nama = document.getElementById('crud-nama').value.trim().toUpperCase();
+      const jk = document.getElementById('crud-jk').value;
+      const status = document.getElementById('crud-status').value;
+      const alamat = document.getElementById('crud-alamat').value.trim().toUpperCase();
+
+      if (!nik || !nama || !alamat) {
+        showToast('NIK, Nama, dan Alamat wajib diisi.', 'error');
+        return;
+      }
+
+      const personObj = { nik, kk, nama, jk, alamat, status };
+      const targetSearchNik = oldNik || nik;
+      const idx = masterAnggota.findIndex(a => a.nik === targetSearchNik);
+
+      if (idx >= 0) {
+        masterAnggota[idx] = personObj;
+      } else {
+        masterAnggota.unshift(personObj);
+      }
+
+      saveLocalData();
+      closeModal('modal-anggota-crud');
+      refreshAllUI();
+      showToast(`Data ${nama} berhasil disimpan.`, 'success');
+
+      if (gasWebAppUrl) {
+        fetch(gasWebAppUrl, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'upsert_anggota', oldNik: targetSearchNik, data: personObj })
+        }).catch(err => console.warn('Gagal sync CRUD ke Sheets:', err));
+      }
+    }
+
+    let pendingDeleteNiks = [];
+
+    function promptDeleteAnggota(nik) {
+      const person = masterAnggota.find(a => a.nik === nik);
+      if (!person) return;
+      pendingDeleteNiks = [nik];
+      document.getElementById('delete-target-name').textContent = person.nama;
+      document.getElementById('delete-target-nik').textContent = person.nik;
+      openModal('modal-delete-confirm');
+    }
+
+    function promptBulkDeleteAnggota() {
+      if (selectedDbNiks.size === 0) return;
+      pendingDeleteNiks = Array.from(selectedDbNiks);
+      document.getElementById('delete-target-name').textContent = `${pendingDeleteNiks.length} Data Terpilih`;
+      document.getElementById('delete-target-nik').textContent = pendingDeleteNiks.slice(0, 3).join(', ') + (pendingDeleteNiks.length > 3 ? '...' : '');
+      openModal('modal-delete-confirm');
+    }
+
+    async function confirmDeleteAnggota() {
+      if (pendingDeleteNiks.length === 0) return;
+      const delSet = new Set(pendingDeleteNiks);
+      masterAnggota = masterAnggota.filter(a => !delSet.has(a.nik));
+      pendingDeleteNiks.forEach(n => {
+        selectedDbNiks.delete(n);
+        selectedCardNiks.delete(n);
       });
 
-      const activeBtn = document.getElementById(`tab-btn-${tabName}`);
-      activeBtn.classList.remove('text-emerald-100', 'hover:bg-white/10', 'font-medium');
-      activeBtn.classList.add('bg-white', 'text-kdmp-900', 'shadow-sm', 'font-semibold');
+      saveLocalData();
+      closeModal('modal-delete-confirm');
+      refreshAllUI();
+      showToast(`${pendingDeleteNiks.length} data berhasil dihapus.`, 'success');
 
-      if (tabName === 'kartu') {
-        renderCardSelector();
-        renderCardsPreview();
-      } else if (tabName === 'database') {
-        renderDatabaseTable();
-      } else if (tabName === 'riwayat') {
-        renderVisitsTable();
+      if (gasWebAppUrl) {
+        const payload = pendingDeleteNiks.length === 1
+          ? { action: 'delete_anggota', nik: pendingDeleteNiks[0] }
+          : { action: 'bulk_delete_anggota', niks: pendingDeleteNiks };
+        fetch(gasWebAppUrl, {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        }).catch(err => console.warn('Gagal hapus di Sheets:', err));
+      }
+      pendingDeleteNiks = [];
+    }
+
+    // =========================================================================
+    // 8. CETAK KARTU QR ANGGOTA & MASYARAKAT UMUM (SOLUSI 2)
+    // =========================================================================
+    function renderCardSelector() {
+      const listEl = document.getElementById('card-selector-list');
+      const searchEl = document.getElementById('card-search-input');
+      if (!listEl) return;
+
+      const q = (searchEl ? searchEl.value : '').trim().toLowerCase();
+      const filtered = masterAnggota.filter(a =>
+        !q ||
+        (a.nama && a.nama.toLowerCase().includes(q)) ||
+        (a.nik && a.nik.includes(q)) ||
+        (a.alamat && a.alamat.toLowerCase().includes(q))
+      ).slice(0, 100);
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="p-4 text-xs text-slate-400 text-center">Tidak ada data anggota tersedia.</div>`;
+        return;
+      }
+
+      listEl.innerHTML = filtered.map(a => {
+        const checked = selectedCardNiks.has(a.nik);
+        return `
+          <label class="flex items-center gap-3 p-3 hover:bg-slate-50 cursor-pointer">
+            <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleCardSelection('${escapeHtml(a.nik)}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500" />
+            <div class="min-w-0 flex-1">
+              <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(a.nama)}</p>
+              <p class="text-[11px] font-mono text-slate-500">NIK: ${escapeHtml(a.nik)} • ${escapeHtml(a.status || 'Anggota')}</p>
+            </div>
+          </label>
+        `;
+      }).join('');
+    }
+
+    function toggleCardSelection(nik, checked) {
+      if (checked) selectedCardNiks.add(nik);
+      else selectedCardNiks.delete(nik);
+      renderCardsPreview();
+    }
+
+    function selectAllForCards() {
+      selectedCardNiks.clear();
+      masterAnggota.slice(0, 8).forEach(a => {
+        if (a.nik) selectedCardNiks.add(a.nik);
+      });
+      renderCardSelector();
+      renderCardsPreview();
+    }
+
+    function buildCardHtml(person, qrDomId) {
+      const isUmum = String(person.status || '').toLowerCase().includes('umum');
+      const headerBg = isUmum ? 'bg-slate-800' : 'bg-kdmp-800';
+      const badgeBg = isUmum ? 'bg-blue-100 text-blue-800 border-blue-300' : 'bg-emerald-100 text-emerald-800 border-emerald-300';
+      const titleLabel = isUmum ? 'MASYARAKAT UMUM' : 'ANGGOTA KDMP TAMANJAYA GUNUNGHALU';
+      const footerLabel = isUmum ? 'KARTU BELANJA MASYARAKAT UMUM' : 'KARTU ANGGOTA KOPERASI KDMP';
+
+      return `
+        <div class="w-[325px] h-[205px] rounded-xl border-2 ${isUmum ? 'border-slate-700' : 'border-kdmp-700'} bg-white shadow-sm overflow-hidden flex flex-col justify-between select-none">
+          <div class="${headerBg} text-white px-3.5 py-2 flex items-center justify-between">
+            <div>
+              <p class="text-[10px] font-extrabold tracking-wide leading-tight uppercase">${titleLabel}</p>
+              <p class="text-[8px] text-white/80">Desa Tamanjaya • Kec. Gununghalu</p>
+            </div>
+            <span class="px-2 py-0.5 rounded text-[8px] font-extrabold uppercase border ${badgeBg}">
+              ${isUmum ? 'UMUM' : 'ANGGOTA'}
+            </span>
+          </div>
+
+          <div class="px-3.5 py-2 flex items-center gap-3 flex-1">
+            <div id="${qrDomId}" class="w-[88px] h-[88px] shrink-0 bg-white p-1 border border-slate-200 rounded-lg flex items-center justify-center"></div>
+            <div class="min-w-0 flex-1 space-y-1">
+              <p class="text-xs font-extrabold text-slate-900 uppercase leading-tight line-clamp-2">${escapeHtml(person.nama)}</p>
+              <p class="text-[10px] font-mono font-bold text-slate-700">NIK: ${escapeHtml(person.nik)}</p>
+              ${person.kk ? `<p class="text-[9px] font-mono text-slate-500">KK: ${escapeHtml(person.kk)}</p>` : ''}
+              <p class="text-[9px] text-slate-600 uppercase leading-snug line-clamp-2">${escapeHtml(person.alamat)}</p>
+            </div>
+          </div>
+
+          <div class="px-3.5 py-1 bg-slate-100 border-t border-slate-200 flex items-center justify-between text-[8px] font-bold text-slate-600">
+            <span>${footerLabel}</span>
+            <span>SCAN DI KASIR</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderCardsPreview() {
+      const previewGrid = document.getElementById('cards-preview-grid');
+      const printArea = document.getElementById('print-area');
+      const countSpan = document.getElementById('selected-card-count');
+      if (!previewGrid || !printArea) return;
+
+      const selectedPeople = masterAnggota.filter(a => selectedCardNiks.has(a.nik));
+      if (countSpan) countSpan.textContent = selectedPeople.length;
+
+      if (selectedPeople.length === 0) {
+        previewGrid.innerHTML = `<div class="col-span-full text-center py-12 text-slate-400 text-sm">Centang nama anggota di sebelah kiri untuk melihat pratinjau kartu QR Code.</div>`;
+        printArea.innerHTML = '';
+        return;
+      }
+
+      previewGrid.innerHTML = selectedPeople.map((p, idx) => buildCardHtml(p, `qr-prev-${idx}`)).join('');
+      printArea.innerHTML = selectedPeople.map((p, idx) => buildCardHtml(p, `qr-print-${idx}`)).join('');
+
+      selectedPeople.forEach((p, idx) => {
+        const qrPayload = JSON.stringify({
+          nik: p.nik,
+          kk: p.kk || '',
+          nama: p.nama,
+          jk: p.jk,
+          alamat: p.alamat,
+          status: p.status || 'Anggota'
+        });
+        const prevBox = document.getElementById(`qr-prev-${idx}`);
+        const printBox = document.getElementById(`qr-print-${idx}`);
+        if (prevBox && typeof QRCode !== 'undefined') {
+          new QRCode(prevBox, { text: qrPayload, width: 78, height: 78, correctLevel: QRCode.CorrectLevel.M });
+        }
+        if (printBox && typeof QRCode !== 'undefined') {
+          new QRCode(printBox, { text: qrPayload, width: 78, height: 78, correctLevel: QRCode.CorrectLevel.M });
+        }
+      });
+    }
+
+    // =========================================================================
+    // 9. RIWAYAT KUNJUNGAN & SINKRONISASI GOOGLE SHEETS
+    // =========================================================================
+    function renderVisitsTable() {
+      const tbody = document.getElementById('visits-table-body');
+      const recentList = document.getElementById('recent-visits-list');
+
+      if (recentList) {
+        if (logKunjungan.length === 0) {
+          recentList.innerHTML = `<p class="text-xs text-slate-400 text-center py-6">Belum ada kunjungan dicatat hari ini.</p>`;
+        } else {
+          recentList.innerHTML = logKunjungan.slice(0, 5).map(v => `
+            <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(v.nama)}</p>
+                <p class="text-[11px] text-kdmp-700 font-semibold truncate">${escapeHtml(v.ringkasanBarang || '-')}</p>
+              </div>
+              <div class="text-right shrink-0">
+                <p class="text-[10px] font-mono text-slate-500">${escapeHtml((v.waktu || '').split(' ')[1] || v.waktu)}</p>
+                <span class="text-[10px] font-semibold ${v.synced ? 'text-emerald-600' : 'text-amber-600'}">
+                  ${v.synced ? '✓ Cloud' : '• Lokal'}
+                </span>
+              </div>
+            </div>
+          `).join('');
+        }
+      }
+
+      if (!tbody) return;
+      if (logKunjungan.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400">Belum ada riwayat kunjungan belanja.</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = logKunjungan.slice(0, 250).map(v => `
+        <tr class="hover:bg-slate-50 transition">
+          <td class="py-3 px-4 font-mono text-xs text-slate-600 whitespace-nowrap">${escapeHtml(v.waktu)}</td>
+          <td class="py-3 px-4 font-mono text-xs">
+            <div class="font-semibold text-slate-700">${escapeHtml(v.nik)}</div>
+            ${v.kk ? `<div class="text-[11px] text-slate-400">KK: ${escapeHtml(v.kk)}</div>` : ''}
+          </td>
+          <td class="py-3 px-4 font-bold text-slate-800 text-xs sm:text-sm">${escapeHtml(v.nama)}</td>
+          <td class="py-3 px-4 text-xs font-semibold text-kdmp-700">${escapeHtml(v.ringkasanBarang || '-')}</td>
+          <td class="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">${escapeHtml(v.alamat)}</td>
+          <td class="py-3 px-4 text-xs text-slate-600">${escapeHtml(v.metode || '-')}</td>
+          <td class="py-3 px-4">
+            <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold ${v.synced ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}">
+              ${v.synced ? 'Tersinkron' : 'Menunggu Sync'}
+            </span>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function refreshAllUI() {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayCount = logKunjungan.filter(v => v.tanggalIso === todayIso || (v.waktu && v.waktu.startsWith(todayIso))).length;
+      const qrCount = logKunjungan.filter(v => String(v.metode || '').toLowerCase().includes('qr')).length;
+      const pendingCount = logKunjungan.filter(v => !v.synced).length;
+
+      const setText = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) el.textContent = val;
+      };
+
+      setText('stat-today-count', todayCount);
+      setText('stat-db-count', masterAnggota.length);
+      setText('stat-qr-count', qrCount);
+      setText('stat-pending-sync', pendingCount);
+      setText('badge-total-anggota', masterAnggota.length);
+      setText('badge-total-kunjungan', logKunjungan.length);
+
+      const emptyHint = document.getElementById('empty-db-hint');
+      if (emptyHint) {
+        emptyHint.classList.toggle('hidden', masterAnggota.length > 0);
+      }
+
+      renderDatabaseTable();
+      renderVisitsTable();
+    }
+
+    async function pushVisitToGoogleSheets(visitObj) {
+      if (!gasWebAppUrl) return;
+      try {
+        const res = await fetch(gasWebAppUrl, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'save_visit', data: visitObj })
+        });
+        const json = await res.json();
+        if (json.status === 'success') {
+          visitObj.synced = true;
+          if (json.spreadsheetUrl) {
+            spreadsheetDirectUrl = json.spreadsheetUrl;
+            localStorage.setItem(STORAGE_KEY_SHEET_URL, spreadsheetDirectUrl);
+            updateSpreadsheetLinkUI();
+          }
+          saveLocalData();
+          refreshAllUI();
+        }
+      } catch (err) {
+        console.warn('Sync kunjungan tertunda (offline):', err);
+      }
+    }
+
+    async function syncPendingVisits() {
+      if (!gasWebAppUrl) {
+        showToast('URL Google Apps Script belum diatur.', 'warning');
+        return;
+      }
+      const pending = logKunjungan.filter(v => !v.synced);
+      if (pending.length === 0) {
+        await fetchDataFromGoogleSheets(false);
+        return;
+      }
+      showToast(`Menyinkronkan ${pending.length} transaksi tertunda...`, 'info');
+      for (const item of pending) {
+        await pushVisitToGoogleSheets(item);
+      }
+      showToast('Sinkronisasi selesai!', 'success');
+    }
+
+    async function fetchDataFromGoogleSheets(silent = false) {
+      if (!gasWebAppUrl) return;
+      updateSyncBadge('syncing', 'Menghubungkan Cloud...');
+      try {
+        const res = await fetch(gasWebAppUrl);
+        const json = await res.json();
+        if (json.status === 'success') {
+          if (json.spreadsheetUrl) {
+            spreadsheetDirectUrl = json.spreadsheetUrl;
+            localStorage.setItem(STORAGE_KEY_SHEET_URL, spreadsheetDirectUrl);
+            updateSpreadsheetLinkUI();
+          }
+          if (Array.isArray(json.anggota) && json.anggota.length > 0) {
+            const map = new Map(masterAnggota.map(a => [a.nik, a]));
+            json.anggota.forEach(a => {
+              if (a.nik) map.set(a.nik, a);
+            });
+            masterAnggota = Array.from(map.values());
+          }
+          if (Array.isArray(json.kunjungan) && json.kunjungan.length > 0) {
+            const visitMap = new Map(logKunjungan.map(v => [v.id, v]));
+            json.kunjungan.forEach(v => {
+              if (v.id && !visitMap.has(v.id)) {
+                visitMap.set(v.id, { ...v, synced: true });
+              }
+            });
+            logKunjungan = Array.from(visitMap.values());
+          }
+          saveLocalData();
+          refreshAllUI();
+          updateSyncBadge('online', 'Terhubung Google Sheets');
+          if (!silent) showToast('Data berhasil ditarik dari Google Spreadsheet.', 'success');
+        } else {
+          updateSyncBadge('offline', 'Mode Lokal (Cek Script)');
+        }
+      } catch (err) {
+        console.warn('Gagal mengambil data dari Google Sheets:', err);
+        updateSyncBadge('offline', 'Mode Lokal (Offline Ready)');
+        if (!silent) showToast('Gagal terhubung ke Google Sheets. Data tetap aman tersimpan lokal.', 'warning');
+      }
+    }
+
+    function saveGasSettings() {
+      const url = document.getElementById('gas-url-input').value.trim();
+      gasWebAppUrl = url || DEFAULT_GAS_WEBAPP_URL;
+      localStorage.setItem(STORAGE_KEY_GAS_URL, gasWebAppUrl);
+      closeModal('modal-settings');
+      fetchDataFromGoogleSheets(false);
+    }
+
+    function updateSyncBadge(state, text) {
+      const dot = document.getElementById('sync-dot');
+      const label = document.getElementById('sync-text');
+      if (label) label.textContent = text;
+      if (dot) {
+        dot.className = 'w-2 h-2 rounded-full ' + (
+          state === 'online' ? 'bg-emerald-400' :
+          state === 'syncing' ? 'bg-sky-400 animate-ping' : 'bg-amber-400'
+        );
+      }
+    }
+
+    function updateSpreadsheetLinkUI() {
+      const box = document.getElementById('spreadsheet-link-box');
+      const link = document.getElementById('spreadsheet-direct-link');
+      if (box && link && spreadsheetDirectUrl) {
+        link.href = spreadsheetDirectUrl;
+        box.classList.remove('hidden');
       }
     }
 
     // =========================================================================
-    // 3. SOLUSI 1: PENCARIAN INSTAN AUTOCOMPLETE (NAMA / NIK / ALAMAT)
+    // 10. UTILITAS MODAL, TOAST & FORMATTER
     // =========================================================================
+    function openModal(id) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.remove('hidden');
+        el.classList.add('flex');
+        lucide.createIcons();
+      }
+    }
+
+    function closeModal(id) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.classList.add('hidden');
+        el.classList.remove('flex');
+      }
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+
+      const colors = {
+        success: 'bg-emerald-600 text-white',
+        error: 'bg-rose-600 text-white',
+        warning: 'bg-amber-600 text-white',
+        info: 'bg-slate-800 text-white'
+      };
+
+      const toast = document.createElement('div');
+      toast.className = `pointer-events-auto px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-semibold flex items-center justify-between gap-3 transition-all ${colors[type] || colors.info}`;
+      toast.innerHTML = `<span>${escapeHtml(message)}</span>`;
+      container.appendChild(toast);
+
+      setTimeout(() => {
+        toast.style.opacity = '0';
+        setTimeout(() => toast.remove(), 300);
+      }, 3500);
+    }
+
+    function normalizeGender(val) {
+      const s = String(val || '').trim().toUpperCase();
+      if (s === 'P' || s.startsWith('PEREMPUAN') || s.startsWith('WANITA') || s === 'F') return 'PEREMPUAN';
+      if (s === 'L' || s.startsWith('LAKI') || s.startsWith('PRIA') || s === 'M') return 'LAKI-LAKI';
+      return '';
+    }
+
+    function formatDateTimeIndonesia(dateObj) {
+      const pad = n => String(n).padStart(2, '0');
+      return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())} ${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}:${pad(dateObj.getSeconds())}`;
+    }
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    // =========================================================================
+    // 2. NAVIGASI TAB & PENCARIAN CEPAT AUTOCOMPLETE (SOLUSI 1)
+    // =========================================================================
+    function switchTab(tabName) {
+      document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
+      document.querySelectorAll('.tab-btn').forEach(btn => {
+        btn.classList.remove('active', 'bg-white', 'text-kdmp-900', 'shadow-sm', 'font-semibold');
+        btn.classList.add('text-emerald-100', 'hover:bg-white/10', 'font-medium');
+      });
+
+      const targetTab = document.getElementById(`tab-${tabName}`);
+      const targetBtn = document.getElementById(`tab-btn-${tabName}`);
+      if (targetTab) targetTab.classList.remove('hidden');
+      if (targetBtn) {
+        targetBtn.classList.add('active', 'bg-white', 'text-kdmp-900', 'shadow-sm', 'font-semibold');
+        targetBtn.classList.remove('text-emerald-100', 'hover:bg-white/10', 'font-medium');
+      }
+
+      if (tabName !== 'kasir' && isScanning) {
+        stopQrScanner();
+      }
+      if (tabName === 'kartu') {
+        renderCardSelector();
+        renderCardsPreview();
+      }
+      lucide.createIcons();
+    }
+
     function setupQuickSearchListener() {
-      const searchInput = document.getElementById('quick-search-input');
+      const input = document.getElementById('quick-search-input');
       const resultsBox = document.getElementById('autocomplete-results');
       const clearBtn = document.getElementById('btn-clear-search');
+      if (!input) return;
 
-      searchInput.addEventListener('input', (e) => {
-        const query = e.target.value.trim().toLowerCase();
+      input.addEventListener('input', () => {
+        const query = input.value.trim().toLowerCase();
         clearBtn.classList.toggle('hidden', query.length === 0);
 
         if (query.length < 2) {
@@ -939,79 +1754,73 @@
           return;
         }
 
-        const matches = masterAnggota.filter(person => {
-          const nama = (person.nama || '').toLowerCase();
-          const nik = (person.nik || '').toLowerCase();
-          const kk = (person.kk || '').toLowerCase();
-          const alamat = (person.alamat || '').toLowerCase();
-          return nama.includes(query) || nik.includes(query) || kk.includes(query) || alamat.includes(query);
-        }).slice(0, 15);
+        const matches = masterAnggota.filter(p =>
+          (p.nama && p.nama.toLowerCase().includes(query)) ||
+          (p.nik && p.nik.includes(query)) ||
+          (p.kk && p.kk.includes(query)) ||
+          (p.alamat && p.alamat.toLowerCase().includes(query))
+        ).slice(0, 15);
 
         if (matches.length === 0) {
-          resultsBox.innerHTML = `
-            <div class="p-4 text-center text-xs text-slate-500">
-              Tidak ditemukan data yang cocok dengan "<strong>${escapeHtml(e.target.value)}</strong>".<br/>
-              <span class="text-kdmp-600 font-semibold">Silakan langsung ketik datanya di formulir sebelah kanan untuk mendaftarkan warga baru.</span>
-            </div>
-          `;
-          resultsBox.classList.remove('hidden');
-          return;
+          resultsBox.innerHTML = `<div class="p-3.5 text-xs text-slate-500 text-center">Tidak ada data cocok. Silakan isi manual di formulir sebelah kanan.</div>`;
+        } else {
+          resultsBox.innerHTML = matches.map(p => `
+            <button type="button" onclick='selectPersonToForm(${JSON.stringify(p).replace(/'/g, "&#39;")}, "Pencarian Cepat")' class="w-full text-left p-3 hover:bg-emerald-50 transition flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <p class="text-xs sm:text-sm font-bold text-slate-800 truncate">${escapeHtml(p.nama)}</p>
+                <p class="text-[11px] font-mono text-slate-500">NIK: ${escapeHtml(p.nik)} ${p.kk ? '• KK: ' + escapeHtml(p.kk) : ''}</p>
+                <p class="text-[11px] text-slate-500 truncate">${escapeHtml(p.alamat)}</p>
+              </div>
+              <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${String(p.status || '').toLowerCase().includes('umum') ? 'bg-blue-50 text-blue-700' : 'bg-emerald-100 text-emerald-700'}">
+                ${escapeHtml(p.status || 'Anggota')}
+              </span>
+            </button>
+          `).join('');
         }
-
-        resultsBox.innerHTML = matches.map((person) => `
-          <button type="button" onclick='selectPersonToForm(${JSON.stringify(person).replace(/'/g, "&#39;")}, "Pencarian Cepat")' class="w-full text-left p-3.5 hover:bg-emerald-50/80 transition flex items-center justify-between gap-3 group">
-            <div class="min-w-0">
-              <p class="font-bold text-sm text-slate-800 group-hover:text-kdmp-800 truncate">${escapeHtml(person.nama)}</p>
-              <p class="text-xs font-mono text-slate-500 mt-0.5">NIK: ${escapeHtml(person.nik)} ${person.kk ? '• KK: ' + escapeHtml(person.kk) : ''} • ${person.jk === 'PEREMPUAN' ? 'P' : 'L'}</p>
-              <p class="text-xs text-slate-500 truncate mt-0.5">${escapeHtml(person.alamat)}</p>
-            </div>
-            <span class="px-2.5 py-1 rounded-lg bg-slate-100 group-hover:bg-kdmp-600 group-hover:text-white text-slate-600 text-xs font-semibold shrink-0 transition">
-              Pilih →
-            </span>
-          </button>
-        `).join('');
-
         resultsBox.classList.remove('hidden');
       });
     }
 
     function clearQuickSearch() {
-      const searchInput = document.getElementById('quick-search-input');
-      searchInput.value = '';
-      document.getElementById('btn-clear-search').classList.add('hidden');
-      document.getElementById('autocomplete-results').classList.add('hidden');
-      searchInput.focus();
+      const input = document.getElementById('quick-search-input');
+      const resultsBox = document.getElementById('autocomplete-results');
+      const clearBtn = document.getElementById('btn-clear-search');
+      if (input) input.value = '';
+      if (resultsBox) {
+        resultsBox.classList.add('hidden');
+        resultsBox.innerHTML = '';
+      }
+      if (clearBtn) clearBtn.classList.add('hidden');
     }
 
-    function selectPersonToForm(person, metodeLabel) {
+    function selectPersonToForm(person, metode = 'Pencarian Cepat') {
+      document.getElementById('input-metode').value = metode;
       document.getElementById('input-nik').value = person.nik || '';
       document.getElementById('input-kk').value = person.kk || '';
       document.getElementById('input-nama').value = (person.nama || '').toUpperCase();
-      document.getElementById('input-jk').value = normalizeGender(person.jk);
-      document.getElementById('input-alamat').value = (person.alamat || '').toUpperCase();
+      document.getElementById('input-jk').value = normalizeGender(person.jk) || '';
       document.getElementById('input-kategori').value = String(person.status || '').toLowerCase().includes('umum') ? 'Masyarakat Umum' : 'Anggota';
-      document.getElementById('input-metode').value = metodeLabel;
+      document.getElementById('input-alamat').value = (person.alamat || '').toUpperCase();
 
       document.getElementById('nik-counter').textContent = `${(person.nik || '').length}/16`;
       document.getElementById('kk-counter').textContent = `${(person.kk || '').length}/16`;
-      document.getElementById('form-mode-subtitle').textContent = `Terisi otomatis via ${metodeLabel}`;
+      document.getElementById('form-mode-subtitle').textContent = `Terisi otomatis via ${metode}`;
 
       clearQuickSearch();
       validateQuotaUI();
-      showToast(`Data ${person.nama} siap dicatat!`, 'success');
+      showToast(`Data ${person.nama} siap diproses (${metode}).`, 'success');
     }
 
     // =========================================================================
-    // 4. FORM KASIR & VALIDASI KUOTA BARANG BERSUBSIDI
+    // 3. VALIDASI KUOTA BARANG BERSUBSIDI & SIMPAN TRANSAKSI KASIR
     // =========================================================================
     function handleNikInput(el) {
       el.value = el.value.replace(/\D/g, '').slice(0, 16);
       document.getElementById('nik-counter').textContent = `${el.value.length}/16`;
-
       if (el.value.length === 16) {
         const existing = masterAnggota.find(a => a.nik === el.value);
-        if (existing) {
-          selectPersonToForm(existing, 'Auto-NIK Terdaftar');
+        if (existing && !document.getElementById('input-nama').value.trim()) {
+          selectPersonToForm(existing, 'Auto-NIK');
           return;
         }
       }
@@ -1027,117 +1836,99 @@
     function toggleQtyInput(type) {
       const chk = document.getElementById(`chk-${type}`);
       const qty = document.getElementById(`qty-${type}`);
-      qty.disabled = !chk.checked;
-      if (chk.checked && (!qty.value || Number(qty.value) < 1)) {
-        qty.value = 1;
-      }
-      validateQuotaUI();
-    }
-
-    function checkSubsidyQuotas(nik, kk) {
-      const now = Date.now();
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
-
-      let sphpBlockedBy = null;
-      let minyakBlockedBy = null;
-      let lpgBlockedBy = null;
-
-      for (const v of logKunjungan) {
-        const vDateIso = v.tanggalIso || (v.waktu ? v.waktu.slice(0, 10) : '');
-        const vTime = v.timestamp || (v.waktu ? new Date(v.waktu.replace(' ', 'T')).getTime() : 0);
-        const items = v.items || {};
-
-        // 1. Beras SPHP: 1 bungkus / hari / NIK
-        if (nik && v.nik === nik && vDateIso === todayIso && Number(items.sphp) > 0) {
-          sphpBlockedBy = v;
-        }
-
-        // 2. Minyak Kita: 1 liter / hari / NIK
-        if (nik && v.nik === nik && vDateIso === todayIso && Number(items.minyak) > 0) {
-          minyakBlockedBy = v;
-        }
-
-        // 3. Gas LPG 3 Kg: 1 tabung / minggu (7 hari terakhir) / No. KK
-        if (kk && v.kk === kk && Number(items.lpg) > 0 && (now - vTime) < sevenDaysMs) {
-          lpgBlockedBy = v;
+      if (chk && qty) {
+        qty.disabled = !chk.checked;
+        if (chk.checked && (!qty.value || Number(qty.value) < 1)) {
+          qty.value = 1;
         }
       }
-
-      return { sphpBlockedBy, minyakBlockedBy, lpgBlockedBy };
     }
 
     function validateQuotaUI() {
       const nik = document.getElementById('input-nik').value.trim();
       const kk = document.getElementById('input-kk').value.trim();
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const sevenDaysAgo = Date.now() - (7 * 24 * 60 * 60 * 1000);
 
       const chkSphp = document.getElementById('chk-sphp');
       const chkLpg = document.getElementById('chk-lpg');
       const chkMinyak = document.getElementById('chk-minyak');
 
-      const rowSphp = document.getElementById('item-row-sphp');
-      const rowLpg = document.getElementById('item-row-lpg');
-      const rowMinyak = document.getElementById('item-row-minyak');
-
       const statusSphp = document.getElementById('status-sphp');
       const statusLpg = document.getElementById('status-lpg');
       const statusMinyak = document.getElementById('status-minyak');
 
-      const { sphpBlockedBy, minyakBlockedBy, lpgBlockedBy } = checkSubsidyQuotas(nik, kk);
-      const alerts = [];
-
-      // Update UI Beras SPHP
-      if (sphpBlockedBy) {
-        chkSphp.checked = false;
-        chkSphp.disabled = true;
-        rowSphp.classList.add('bg-rose-50', 'border-rose-200', 'opacity-75');
-        statusSphp.className = 'text-[10px] font-bold text-rose-600';
-        statusSphp.textContent = `TERKUNCI: Sudah beli hari ini (${sphpBlockedBy.waktu.split(' ')[1] || sphpBlockedBy.waktu})`;
-        alerts.push(`NIK ini sudah mengambil kuota Beras SPHP hari ini.`);
-      } else {
-        chkSphp.disabled = false;
-        rowSphp.classList.remove('bg-rose-50', 'border-rose-200', 'opacity-75');
-        statusSphp.className = 'text-[10px] text-slate-500';
-        statusSphp.textContent = 'Maks. 1 bungkus / hari / NIK';
-      }
-
-      // Update UI Gas LPG 3 Kg
-      if (lpgBlockedBy) {
-        chkLpg.checked = false;
-        chkLpg.disabled = true;
-        rowLpg.classList.add('bg-rose-50', 'border-rose-200', 'opacity-75');
-        statusLpg.className = 'text-[10px] font-bold text-rose-600';
-        statusLpg.textContent = `TERKUNCI: Sudah diambil oleh ${lpgBlockedBy.nama} (${lpgBlockedBy.waktu.slice(0, 10)})`;
-        alerts.push(`No. KK ini sudah mengambil Gas LPG 3 Kg dalam 7 hari terakhir (oleh ${lpgBlockedBy.nama}).`);
-      } else {
-        chkLpg.disabled = false;
-        rowLpg.classList.remove('bg-rose-50', 'border-rose-200', 'opacity-75');
-        statusLpg.className = 'text-[10px] text-slate-500';
-        statusLpg.textContent = 'Maks. 1 tabung / minggu / KK';
-      }
-
-      // Update UI Minyak Kita
-      if (minyakBlockedBy) {
-        chkMinyak.checked = false;
-        chkMinyak.disabled = true;
-        rowMinyak.classList.add('bg-rose-50', 'border-rose-200', 'opacity-75');
-        statusMinyak.className = 'text-[10px] font-bold text-rose-600';
-        statusMinyak.textContent = `TERKUNCI: Sudah beli hari ini (${minyakBlockedBy.waktu.split(' ')[1] || minyakBlockedBy.waktu})`;
-        alerts.push(`NIK ini sudah mengambil kuota Minyak Kita hari ini.`);
-      } else {
-        chkMinyak.disabled = false;
-        rowMinyak.classList.remove('bg-rose-50', 'border-rose-200', 'opacity-75');
-        statusMinyak.className = 'text-[10px] text-slate-500';
-        statusMinyak.textContent = 'Maks. 1 liter / hari / NIK';
-      }
+      const rowSphp = document.getElementById('item-row-sphp');
+      const rowLpg = document.getElementById('item-row-lpg');
+      const rowMinyak = document.getElementById('item-row-minyak');
 
       const alertBox = document.getElementById('quota-alert-box');
       const alertText = document.getElementById('quota-alert-text');
-      if (alerts.length > 0) {
+      const warnings = [];
+
+      // Reset status visual
+      [
+        { chk: chkSphp, st: statusSphp, row: rowSphp, def: 'Maks. 1 bungkus / hari / NIK' },
+        { chk: chkLpg, st: statusLpg, row: rowLpg, def: 'Maks. 1 tabung / minggu / KK' },
+        { chk: chkMinyak, st: statusMinyak, row: rowMinyak, def: 'Maks. 1 liter / hari / NIK' }
+      ].forEach(item => {
+        item.chk.disabled = false;
+        item.st.textContent = item.def;
+        item.st.className = 'text-[10px] text-slate-500';
+        item.row.classList.remove('bg-rose-50', 'border-rose-300');
+        item.row.classList.add('bg-white', 'border-slate-200');
+      });
+
+      // 1. Cek Beras SPHP & Minyak Kita berdasarkan NIK hari ini
+      if (nik) {
+        const todayNikVisits = logKunjungan.filter(v => v.nik === nik && (v.tanggalIso === todayIso || (v.waktu && v.waktu.startsWith(todayIso))));
+        const boughtSphpToday = todayNikVisits.find(v => v.items && Number(v.items.sphp) > 0);
+        if (boughtSphpToday) {
+          chkSphp.checked = false;
+          chkSphp.disabled = true;
+          statusSphp.textContent = `Sudah beli hari ini (${boughtSphpToday.waktu.split(' ')[1] || 'Tercatat'})`;
+          statusSphp.className = 'text-[10px] font-bold text-rose-600';
+          rowSphp.classList.remove('bg-white', 'border-slate-200');
+          rowSphp.classList.add('bg-rose-50', 'border-rose-300');
+          warnings.push('Kuota Beras SPHP hari ini untuk NIK ini sudah habis.');
+        }
+
+        const boughtMinyakToday = todayNikVisits.find(v => v.items && Number(v.items.minyak) > 0);
+        if (boughtMinyakToday) {
+          chkMinyak.checked = false;
+          chkMinyak.disabled = true;
+          statusMinyak.textContent = `Sudah beli hari ini (${boughtMinyakToday.waktu.split(' ')[1] || 'Tercatat'})`;
+          statusMinyak.className = 'text-[10px] font-bold text-rose-600';
+          rowMinyak.classList.remove('bg-white', 'border-slate-200');
+          rowMinyak.classList.add('bg-rose-50', 'border-rose-300');
+          warnings.push('Kuota Minyak Kita hari ini untuk NIK ini sudah habis.');
+        }
+      }
+
+      // 2. Cek Gas LPG 3 Kg berdasarkan No. KK dalam 7 hari terakhir
+      if (kk) {
+        const recentKkLpg = logKunjungan.find(v => {
+          if (v.kk !== kk || !v.items || Number(v.items.lpg) <= 0) return false;
+          const ts = v.timestamp || (v.waktu ? new Date(v.waktu.replace(' ', 'T')).getTime() : 0);
+          return ts >= sevenDaysAgo;
+        });
+        if (recentKkLpg) {
+          chkLpg.checked = false;
+          chkLpg.disabled = true;
+          statusLpg.textContent = `Sudah diambil oleh ${recentKkLpg.nama} (${recentKkLpg.waktu.slice(0, 10)})`;
+          statusLpg.className = 'text-[10px] font-bold text-rose-600';
+          rowLpg.classList.remove('bg-white', 'border-slate-200');
+          rowLpg.classList.add('bg-rose-50', 'border-rose-300');
+          warnings.push(`Kuota Gas LPG 3 Kg minggu ini untuk KK ${kk} sudah diambil oleh ${recentKkLpg.nama}.`);
+        }
+      }
+
+      if (warnings.length > 0) {
         alertBox.classList.remove('hidden');
-        alertText.textContent = alerts.join(' ');
+        alertText.textContent = warnings.join(' ');
       } else {
         alertBox.classList.add('hidden');
+        alertText.textContent = '';
       }
     }
 
@@ -1154,14 +1945,13 @@
 
     async function handleSaveVisit(event) {
       event.preventDefault();
-
       const nik = document.getElementById('input-nik').value.trim();
       const kk = document.getElementById('input-kk').value.trim();
       const nama = document.getElementById('input-nama').value.trim().toUpperCase();
       const jk = document.getElementById('input-jk').value;
       const kategori = document.getElementById('input-kategori').value;
       const alamat = document.getElementById('input-alamat').value.trim().toUpperCase();
-      const metode = document.getElementById('input-metode').value;
+      const metode = document.getElementById('input-metode').value || 'Input Manual Baru';
       const keterangan = document.getElementById('input-keterangan').value.trim();
 
       const sphp = document.getElementById('chk-sphp').checked ? 1 : 0;
@@ -1175,37 +1965,28 @@
         return;
       }
 
-      if (sphp === 0 && lpg === 0 && urea === 0 && npk === 0 && minyak === 0) {
+      if (sphp + lpg + urea + npk + minyak === 0) {
         showToast('Pilih minimal 1 barang bersubsidi yang dibeli.', 'warning');
         return;
       }
 
       if (lpg > 0 && kk.length < 16) {
-        showToast('Nomor KK (16 digit) wajib diisi untuk pembelian Gas LPG 3 Kg.', 'error');
+        showToast('Nomor KK (16 digit) wajib diisi untuk pembelian Gas LPG 3 Kg.', 'warning');
         document.getElementById('input-kk').focus();
         return;
       }
 
-      // Cek ulang kuota sebelum menyimpan
-      const { sphpBlockedBy, minyakBlockedBy, lpgBlockedBy } = checkSubsidyQuotas(nik, kk);
-      if ((sphp > 0 && sphpBlockedBy) || (minyak > 0 && minyakBlockedBy) || (lpg > 0 && lpgBlockedBy)) {
-        validateQuotaUI();
-        showToast('Transaksi ditolak karena melebihi batas kuota subsidi.', 'error');
-        return;
-      }
-
       const summaryParts = [];
-      if (sphp > 0) summaryParts.push(`Beras SPHP (${sphp} Bks)`);
-      if (lpg > 0) summaryParts.push(`Gas LPG 3Kg (${lpg} Tbg)`);
-      if (urea > 0) summaryParts.push(`Pupuk Urea (${urea} Zak)`);
-      if (npk > 0) summaryParts.push(`Pupuk NPK (${npk} Zak)`);
-      if (minyak > 0) summaryParts.push(`Minyak Kita (${minyak} Ltr)`);
+      if (sphp) summaryParts.push(`Beras SPHP (${sphp} Bks)`);
+      if (lpg) summaryParts.push(`Gas LPG 3Kg (${lpg} Tbg)`);
+      if (urea) summaryParts.push(`Pupuk Urea (${urea} Zak)`);
+      if (npk) summaryParts.push(`Pupuk NPK (${npk} Zak)`);
+      if (minyak) summaryParts.push(`Minyak Kita (${minyak} Ltr)`);
 
       const now = new Date();
-      const waktuStr = formatDateTimeIndonesia(now);
       const visitObj = {
-        id: 'TRX-' + Date.now(),
-        waktu: waktuStr,
+        id: `TRX-${Date.now()}`,
+        waktu: formatDateTimeIndonesia(now),
         tanggalIso: now.toISOString().slice(0, 10),
         timestamp: now.getTime(),
         nik,
@@ -1221,24 +2002,21 @@
         synced: false
       };
 
-      // Simpan ke Log Kunjungan
       logKunjungan.unshift(visitObj);
 
-      // Upsert profil warga ke Master Anggota agar kunjungan berikutnya langsung ditemukan
-      const existingIdx = masterAnggota.findIndex(a => a.nik === nik);
-      const updatedProfile = {
-        nik,
-        kk: kk || (existingIdx >= 0 ? masterAnggota[existingIdx].kk : ''),
-        nama,
-        jk,
-        alamat,
-        status: kategori
-      };
-
-      if (existingIdx >= 0) {
-        masterAnggota[existingIdx] = updatedProfile;
+      // Simpan/perbarui profil ke Master Anggota
+      const idx = masterAnggota.findIndex(a => a.nik === nik);
+      if (idx >= 0) {
+        masterAnggota[idx] = {
+          ...masterAnggota[idx],
+          kk: kk || masterAnggota[idx].kk || '',
+          nama,
+          jk,
+          alamat,
+          status: kategori
+        };
       } else {
-        masterAnggota.unshift(updatedProfile);
+        masterAnggota.unshift({ nik, kk, nama, jk, alamat, status: kategori });
       }
 
       saveLocalData();
@@ -1252,41 +2030,40 @@
     }
 
     // =========================================================================
-    // 5. IMPORT & EXPORT EXCEL (.XLSX / .CSV)
+    // 4. IMPORT & EXPORT EXCEL (SHEETJS)
     // =========================================================================
     function downloadExcelTemplate() {
-      const sampleData = [
+      const sampleRows = [
         {
           NIK: '3217120101850001',
-          'No KK': '3217120101100001',
-          'Nama Lengkap': 'ASEP SUNANDAR',
-          'Jenis Kelamin': 'LAKI-LAKI',
-          Alamat: 'KP. MARIUK RT 01/02 DESA TAMANJAYA GUNUNGHALU',
+          No_KK: '3217120101850099',
+          Nama: 'ASEP SUNANDAR',
+          Jenis_Kelamin: 'LAKI-LAKI',
+          Alamat: 'KP. MARIUK RT 01 RW 02 DESA TAMANJAYA GUNUNGHALU',
           Status: 'Anggota'
         },
         {
-          NIK: '3217124505900002',
-          'No KK': '3217120101100002',
-          'Nama Lengkap': 'SITI NURJANAH',
-          'Jenis Kelamin': 'PEREMPUAN',
-          Alamat: 'KP. TAMANJAYA RT 03/01 DESA TAMANJAYA GUNUNGHALU',
+          NIK: '3217124506900002',
+          No_KK: '3217124506900088',
+          Nama: 'SITI AMINAH',
+          Jenis_Kelamin: 'PEREMPUAN',
+          Alamat: 'KP. PASIRANGIN RT 03 RW 01 DESA TAMANJAYA GUNUNGHALU',
           Status: 'Masyarakat Umum'
         }
       ];
-
-      const ws = XLSX.utils.json_to_sheet(sampleData);
+      const ws = XLSX.utils.json_to_sheet(sampleRows);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Template_Anggota');
       XLSX.writeFile(wb, 'Template_Database_KDMP_Tamanjaya.xlsx');
     }
 
     async function handleExcelImport(event) {
-      const file = event.target.files && event.target.files[0];
+      const file = event.target.files[0];
       if (!file) return;
 
       try {
-        const buffer = await file.arrayBuffer();
-        const workbook = XLSX.read(buffer, { type: 'array' });
+        const data = await file.arrayBuffer();
+        const workbook = XLSX.read(data, { type: 'array' });
         const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
         const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
 
@@ -1295,44 +2072,48 @@
           return;
         }
 
-        const localMap = new Map(masterAnggota.map(a => [a.nik, a]));
+        const existingMap = new Map(masterAnggota.map(a => [a.nik, a]));
         const importedList = [];
+        let addedCount = 0;
 
         rows.forEach(row => {
-          const keys = Object.keys(row);
-          const getVal = (patterns) => {
-            const foundKey = keys.find(k => patterns.some(p => k.toLowerCase().replace(/[^a-z0-9]/g, '').includes(p)));
-            return foundKey ? String(row[foundKey]).trim() : '';
-          };
+          const normRow = {};
+          Object.keys(row).forEach(k => {
+            normRow[k.toLowerCase().replace(/[^a-z0-9]/g, '')] = String(row[k] || '').trim();
+          });
 
-          const nik = getVal(['nik', 'noktp', 'ktp']).replace(/\D/g, '');
-          const kk = getVal(['nokk', 'kk', 'kartukeluarga']).replace(/\D/g, '');
-          const nama = getVal(['nama', 'namalengkap']).toUpperCase();
-          const jk = normalizeGender(getVal(['jeniskelamin', 'jk', 'kelamin', 'lp'])) || 'LAKI-LAKI';
-          const alamat = getVal(['alamat', 'kampung', 'dusun']).toUpperCase();
-          const rawStatus = getVal(['status', 'kategori']);
+          const nik = (normRow.nik || normRow.nonik || normRow.nomornik || '').replace(/\D/g, '');
+          const kk = (normRow.kk || normRow.nokk || normRow.nomorkk || '').replace(/\D/g, '');
+          const nama = (normRow.nama || normRow.namalengkap || normRow.namawarga || '').toUpperCase();
+          const jk = normalizeGender(normRow.jeniskelamin || normRow.jk || normRow.kelamin || 'LAKI-LAKI') || 'LAKI-LAKI';
+          const alamat = (normRow.alamat || normRow.alamatlengkap || normRow.kampung || '').toUpperCase();
+          const rawStatus = normRow.status || normRow.kategori || 'Anggota';
           const status = rawStatus.toLowerCase().includes('umum') ? 'Masyarakat Umum' : 'Anggota';
 
-          if (nik && nama) {
-            const personObj = { nik, kk, nama, jk, alamat, status };
-            localMap.set(nik, personObj);
-            importedList.push(personObj);
+          if (!nik && !nama) return;
+          const personObj = { nik, kk, nama, jk, alamat, status };
+          if (nik) {
+            if (!existingMap.has(nik)) addedCount++;
+            existingMap.set(nik, personObj);
+          } else {
+            addedCount++;
           }
+          importedList.push(personObj);
         });
 
-        masterAnggota = Array.from(localMap.values());
+        masterAnggota = Array.from(existingMap.values());
         saveLocalData();
         refreshAllUI();
-        showToast(`Berhasil mengimpor ${importedList.length} data warga/anggota dari Excel!`, 'success');
+        showToast(`Berhasil mengimpor ${importedList.length} baris (${addedCount} data baru).`, 'success');
 
         if (gasWebAppUrl && importedList.length > 0) {
           fetch(gasWebAppUrl, {
             method: 'POST',
             body: JSON.stringify({ action: 'bulk_import', data: importedList })
-          }).catch(err => console.warn('Bulk import sync gagal:', err));
+          }).catch(err => console.warn('Gagal bulk import ke Sheets:', err));
         }
       } catch (err) {
-        console.error('Gagal membaca Excel:', err);
+        console.error('Error membaca Excel:', err);
         showToast('Gagal membaca file Excel. Pastikan format .xlsx / .xls / .csv valid.', 'error');
       } finally {
         event.target.value = '';
@@ -1341,21 +2122,18 @@
 
     function exportDatabaseToExcel() {
       if (masterAnggota.length === 0) {
-        showToast('Belum ada data anggota untuk diekspor.', 'warning');
+        showToast('Belum ada data anggota untuk diexport.', 'warning');
         return;
       }
-
-      const exportRows = masterAnggota.map((a, i) => ({
-        No: i + 1,
+      const rows = masterAnggota.map(a => ({
         NIK: a.nik,
-        'No KK': a.kk || '',
-        'Nama Lengkap': a.nama,
-        'Jenis Kelamin': a.jk,
+        No_KK: a.kk || '',
+        Nama_Lengkap: a.nama,
+        Jenis_Kelamin: a.jk,
         Alamat: a.alamat,
         Status: a.status || 'Anggota'
       }));
-
-      const ws = XLSX.utils.json_to_sheet(exportRows);
+      const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, 'Master_Anggota');
       XLSX.writeFile(wb, `Database_Anggota_KDMP_${new Date().toISOString().slice(0, 10)}.xlsx`);
@@ -1363,924 +2141,31 @@
 
     function exportVisitsToExcel() {
       if (logKunjungan.length === 0) {
-        showToast('Belum ada riwayat kunjungan untuk diekspor.', 'warning');
+        showToast('Belum ada riwayat transaksi untuk diexport.', 'warning');
         return;
       }
-
-      const exportRows = logKunjungan.map((v, i) => ({
-        No: i + 1,
-        'ID Transaksi': v.id,
-        'Tanggal & Waktu': v.waktu,
+      const rows = logKunjungan.map(v => ({
+        ID_Transaksi: v.id,
+        Waktu: v.waktu,
         NIK: v.nik,
-        'No KK': v.kk || '',
-        'Nama Lengkap': v.nama,
-        'Jenis Kelamin': v.jk,
+        No_KK: v.kk || '',
+        Nama_Lengkap: v.nama,
+        Jenis_Kelamin: v.jk,
         Alamat: v.alamat,
-        'Beras SPHP (Bks)': v.items?.sphp || 0,
-        'Gas LPG 3Kg (Tbg)': v.items?.lpg || 0,
-        'Pupuk Urea (Zak)': v.items?.urea || 0,
-        'Pupuk NPK (Zak)': v.items?.npk || 0,
-        'Minyak Kita (Ltr)': v.items?.minyak || 0,
-        'Ringkasan Barang': v.ringkasanBarang || '',
-        Kategori: v.kategori || 'Anggota',
-        'Metode Input': v.metode || '',
+        Beras_SPHP_Bks: v.items?.sphp || 0,
+        Gas_LPG_3Kg_Tbg: v.items?.lpg || 0,
+        Pupuk_Urea_Zak: v.items?.urea || 0,
+        Pupuk_NPK_Zak: v.items?.npk || 0,
+        Minyak_Kita_Ltr: v.items?.minyak || 0,
+        Ringkasan_Barang: v.ringkasanBarang || '',
+        Kategori: v.kategori || '',
+        Metode: v.metode || '',
         Keterangan: v.keterangan || ''
       }));
-
-      const ws = XLSX.utils.json_to_sheet(exportRows);
+      const ws = XLSX.utils.json_to_sheet(rows);
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Laporan_Belanja_Subsidi');
+      XLSX.utils.book_append_sheet(wb, ws, 'Laporan_Belanja_KDMP');
       XLSX.writeFile(wb, `Laporan_Belanja_KDMP_Tamanjaya_${new Date().toISOString().slice(0, 10)}.xlsx`);
-    }
-
-    // =========================================================================
-    // 6. SOLUSI 2: PEMINDAI QR CODE KAMERA & GALERI FOTO (HTML5-QRCODE)
-    // =========================================================================
-    function toggleQrScanner() {
-      if (isScanning) {
-        stopQrScanner();
-      } else {
-        startQrScanner();
-      }
-    }
-
-    async function startQrScanner(cameraIndexOverride = null) {
-      const wrapper = document.getElementById('qr-scanner-wrapper');
-      const btnLabel = document.getElementById('scanner-btn-label');
-      const helpBox = document.getElementById('camera-permission-help');
-      const errorDetail = document.getElementById('camera-error-detail');
-      const activeCamLabel = document.getElementById('camera-active-label');
-      const switchCamBtn = document.getElementById('btn-switch-camera');
-
-      wrapper.classList.remove('hidden');
-      helpBox.classList.add('hidden');
-      btnLabel.textContent = 'Memuat Kamera...';
-
-      // Cek apakah dibuka via protokol non-aman (file:// atau http:// non-localhost)
-      if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
-        helpBox.classList.remove('hidden');
-        errorDetail.textContent = 'Browser memblokir kamera karena halaman dibuka tanpa HTTPS (misalnya dibuka langsung dari file penyimpanan HP).';
-        btnLabel.textContent = 'Buka Kamera Scan QR';
-        lucide.createIcons();
-        return;
-      }
-
-      if (!html5QrCode) {
-        html5QrCode = new Html5Qrcode("qr-reader");
-      }
-
-      const qrConfig = {
-        fps: 10,
-        qrbox: (viewfinderWidth, viewfinderHeight) => {
-          const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
-          const boxSize = Math.max(160, Math.floor(minEdge * 0.72));
-          return { width: boxSize, height: boxSize };
-        }
-      };
-
-      const onScanSuccess = (decodedText) => handleQrDecoded(decodedText);
-      const onScanError = () => { /* Abaikan frame kosong */ };
-
-      try {
-        // 1. Deteksi daftar kamera HP yang tersedia terlebih dahulu
-        if (availableCameras.length === 0) {
-          availableCameras = await Html5Qrcode.getCameras();
-          if (availableCameras && availableCameras.length > 0) {
-            // Prioritaskan kamera belakang (back / rear / environment)
-            const backIdx = availableCameras.findIndex(cam =>
-              /back|rear|belakang|environment|0/i.test(cam.label || '')
-            );
-            currentCameraIndex = backIdx >= 0 ? backIdx : (availableCameras.length > 1 ? availableCameras.length - 1 : 0);
-          }
-        }
-
-        if (cameraIndexOverride !== null && availableCameras.length > 0) {
-          currentCameraIndex = cameraIndexOverride % availableCameras.length;
-        }
-
-        if (availableCameras.length > 1) {
-          switchCamBtn.classList.remove('hidden');
-        } else {
-          switchCamBtn.classList.add('hidden');
-        }
-
-        // 2. Jalankan kamera berdasarkan ID kamera terpilih, atau fallback ke facingMode
-        if (availableCameras.length > 0) {
-          const selectedCam = availableCameras[currentCameraIndex];
-          await html5QrCode.start(selectedCam.id, qrConfig, onScanSuccess, onScanError);
-          activeCamLabel.textContent = `Aktif: ${selectedCam.label || 'Kamera ' + (currentCameraIndex + 1)}`;
-        } else {
-          await html5QrCode.start({ facingMode: "environment" }, qrConfig, onScanSuccess, onScanError);
-          activeCamLabel.textContent = 'Arahkan kamera ke QR Kartu Anggota';
-        }
-
-        isScanning = true;
-        btnLabel.textContent = 'Tutup Kamera QR';
-      } catch (err) {
-        console.warn('Percobaan kamera utama gagal, mencoba fallback default:', err);
-        try {
-          // Fallback terakhir: biarkan browser memilih kamera apa saja yang tersedia
-          await html5QrCode.start({ facingMode: "user" }, qrConfig, onScanSuccess, onScanError);
-          isScanning = true;
-          btnLabel.textContent = 'Tutup Kamera QR';
-          activeCamLabel.textContent = 'Kamera Default Aktif';
-        } catch (fallbackErr) {
-          isScanning = false;
-          btnLabel.textContent = 'Buka Kamera Scan QR';
-          helpBox.classList.remove('hidden');
-          errorDetail.textContent = `Detail: ${fallbackErr?.message || fallbackErr || 'Izin kamera ditolak oleh browser.'}`;
-          lucide.createIcons();
-          showToast('Kamera tidak dapat diakses. Gunakan tombol Scan Foto QR atau aktifkan izin kamera.', 'error');
-        }
-      }
-    }
-
-    async function switchNextCamera() {
-      if (availableCameras.length <= 1) return;
-      const nextIdx = (currentCameraIndex + 1) % availableCameras.length;
-      if (html5QrCode && isScanning) {
-        await html5QrCode.stop();
-        isScanning = false;
-      }
-      startQrScanner(nextIdx);
-    }
-
-    async function handleQrFileUpload(event) {
-      const file = event.target.files && event.target.files[0];
-      if (!file) return;
-
-      if (isScanning) {
-        await stopQrScanner();
-      }
-
-      if (!html5QrCode) {
-        html5QrCode = new Html5Qrcode("qr-reader");
-      }
-
-      showToast('Membaca QR Code dari gambar...', 'info');
-      try {
-        const decodedText = await html5QrCode.scanFile(file, true);
-        handleQrDecoded(decodedText);
-      } catch (err) {
-        console.error('Gagal membaca QR dari gambar:', err);
-        showToast('QR Code tidak terbaca pada foto tersebut. Pastikan gambar jelas & tidak buram.', 'error');
-      } finally {
-        event.target.value = '';
-      }
-    }
-
-    async function stopQrScanner() {
-      const wrapper = document.getElementById('qr-scanner-wrapper');
-      const btnLabel = document.getElementById('scanner-btn-label');
-      if (html5QrCode && isScanning) {
-        try {
-          await html5QrCode.stop();
-        } catch (e) {
-          console.error(e);
-        }
-      }
-      isScanning = false;
-      wrapper.classList.add('hidden');
-      btnLabel.textContent = 'Buka Kamera Scan QR';
-    }
-
-    function handleQrDecoded(decodedText) {
-      // Format QR Kartu KDMP: "KDMP|NIK|NAMA|JK|ALAMAT" atau hanya NIK 16 digit
-      let foundPerson = null;
-      const cleanText = decodedText.trim();
-
-      if (cleanText.startsWith('KDMP|')) {
-        const parts = cleanText.split('|');
-        const nik = (parts[1] || '').trim();
-        foundPerson = masterAnggota.find(a => a.nik === nik) || {
-          nik: nik,
-          nama: parts[2] || '',
-          jk: parts[3] || '',
-          alamat: parts[4] || '',
-          status: 'Anggota'
-        };
-      } else {
-        // Jika QR berisi NIK saja
-        foundPerson = masterAnggota.find(a => a.nik === cleanText);
-      }
-
-      if (foundPerson && foundPerson.nik) {
-        stopQrScanner();
-        selectPersonToForm(foundPerson, 'Scan QR Kartu');
-      } else {
-        showToast(`QR terbaca (${cleanText}), tetapi NIK tidak ditemukan di database.`, 'warning');
-      }
-    }
-
-    // =========================================================================
-    // 7. GENERATOR & CETAK KARTU QR ANGGOTA (SOLUSI 2)
-    // =========================================================================
-    function renderCardSelector() {
-      const query = document.getElementById('card-search-input').value.trim().toLowerCase();
-      const container = document.getElementById('card-selector-list');
-
-      const filtered = masterAnggota.filter(p =>
-        p.nama.toLowerCase().includes(query) ||
-        p.nik.includes(query) ||
-        p.alamat.toLowerCase().includes(query)
-      ).slice(0, 50);
-
-      if (filtered.length === 0) {
-        container.innerHTML = `<p class="p-4 text-xs text-slate-400 text-center">Data anggota tidak ditemukan.</p>`;
-        return;
-      }
-
-      container.innerHTML = filtered.map(p => {
-        const checked = selectedCardNiks.has(p.nik) ? 'checked' : '';
-        return `
-          <label class="flex items-center gap-3 p-3 hover:bg-slate-50 cursor-pointer">
-            <input type="checkbox" ${checked} onchange="toggleCardSelection('${p.nik}')" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500" />
-            <div class="min-w-0 flex-1">
-              <p class="text-xs font-bold text-slate-800 truncate">${escapeHtml(p.nama)}</p>
-              <p class="text-[11px] font-mono text-slate-500">${escapeHtml(p.nik)}</p>
-            </div>
-          </label>
-        `;
-      }).join('');
-    }
-
-    function toggleCardSelection(nik) {
-      if (selectedCardNiks.has(nik)) {
-        selectedCardNiks.delete(nik);
-      } else {
-        selectedCardNiks.add(nik);
-      }
-      renderCardsPreview();
-    }
-
-    function selectAllForCards() {
-      selectedCardNiks.clear();
-      masterAnggota.slice(0, 8).forEach(p => selectedCardNiks.add(p.nik));
-      renderCardSelector();
-      renderCardsPreview();
-    }
-
-    function renderCardsPreview() {
-      const grid = document.getElementById('cards-preview-grid');
-      const printArea = document.getElementById('print-area');
-      const countLabel = document.getElementById('selected-card-count');
-
-      const selectedPeople = masterAnggota.filter(p => selectedCardNiks.has(p.nik));
-      if (countLabel) {
-        countLabel.textContent = selectedPeople.length;
-      }
-
-      if (selectedPeople.length === 0) {
-        grid.innerHTML = `
-          <div class="col-span-full text-center py-12 text-slate-400 text-sm">
-            Centang nama anggota di sebelah kiri untuk melihat pratinjau kartu QR Code.
-          </div>
-        `;
-        printArea.innerHTML = '';
-        return;
-      }
-
-      const buildCardHtml = (person, idx, prefix) => {
-        const isUmum = String(person.status || '').toLowerCase().includes('umum');
-        const headerGradient = isUmum ? 'from-slate-800 to-blue-700' : 'from-kdmp-800 to-kdmp-600';
-        const borderColor = isUmum ? 'border-blue-700' : 'border-kdmp-700';
-        const cardTitle = isUmum ? 'MASYARAKAT UMUM' : 'ANGGOTA KDMP TAMANJAYA GUNUNGHALU';
-        const cardSubtitle = isUmum ? 'KOPERASI KDMP TAMANJAYA • GUNUNGHALU' : 'KARTU BELANJA RESMI ANGGOTA';
-        const badgeText = isUmum ? 'UMUM' : 'ANGGOTA';
-        const nameLabel = isUmum ? 'Nama Pembeli (Masyarakat Umum)' : 'Nama Anggota';
-        const idColor = isUmum ? 'text-blue-700' : 'text-kdmp-700';
-
-        return `
-        <div class="bg-white border-2 ${borderColor} rounded-xl overflow-hidden shadow-sm flex flex-col justify-between" style="width: 325px; height: 204px;">
-          <div class="bg-gradient-to-r ${headerGradient} text-white px-3.5 py-2 flex items-center justify-between gap-2">
-            <div class="min-w-0">
-              <p class="text-[10px] font-extrabold tracking-wide leading-tight uppercase truncate">${cardTitle}</p>
-              <p class="text-[8.5px] text-white/85 mt-0.5 truncate">${cardSubtitle}</p>
-            </div>
-            <span class="text-[9px] font-bold bg-white/20 px-2 py-0.5 rounded-full shrink-0">${badgeText}</span>
-          </div>
-          
-          <div class="p-3 flex items-center justify-between gap-2.5 flex-1">
-            <div class="min-w-0 flex-1 space-y-1">
-              <p class="text-[9.5px] text-slate-400 font-semibold uppercase">${nameLabel}</p>
-              <p class="text-xs font-extrabold text-slate-900 leading-tight line-clamp-2">${escapeHtml(person.nama)}</p>
-              <p class="text-[11px] font-mono font-bold ${idColor}">${escapeHtml(person.nik)}</p>
-              <p class="text-[9px] text-slate-500 line-clamp-2 leading-tight">${escapeHtml(person.alamat)}</p>
-            </div>
-            <div class="shrink-0 bg-white p-1.5 border border-slate-200 rounded-lg">
-              <div id="${prefix}-qr-${idx}"></div>
-            </div>
-          </div>
-
-          <div class="bg-slate-100 px-3 py-1 text-[9px] text-slate-600 flex justify-between items-center border-t border-slate-200">
-            <span class="font-semibold ${idColor}">${isUmum ? 'MASYARAKAT UMUM' : 'ANGGOTA KDMP'}</span>
-            <span class="font-bold text-slate-700">${escapeHtml(person.jk === 'PEREMPUAN' ? 'P' : 'L')}</span>
-          </div>
-        </div>
-      `;
-      };
-
-      grid.innerHTML = selectedPeople.map((p, idx) => buildCardHtml(p, idx, 'preview')).join('');
-      printArea.innerHTML = selectedPeople.map((p, idx) => buildCardHtml(p, idx, 'print')).join('');
-
-      // Render QR Code ke masing-masing kartu
-      selectedPeople.forEach((p, idx) => {
-        const qrPayload = `KDMP|${p.nik}|${p.nama}|${p.jk}|${p.alamat}`;
-        new QRCode(document.getElementById(`preview-qr-${idx}`), {
-          text: qrPayload,
-          width: 74,
-          height: 74,
-          correctLevel: QRCode.CorrectLevel.M
-        });
-        new QRCode(document.getElementById(`print-qr-${idx}`), {
-          text: qrPayload,
-          width: 74,
-          height: 74,
-          correctLevel: QRCode.CorrectLevel.M
-        });
-      });
-    }
-
-    // =========================================================================
-    // 7. RENDER TABEL & STATISTIK UI
-    // =========================================================================
-    function refreshAllUI() {
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const todayVisits = logKunjungan.filter(v => v.tanggalIso === todayIso || (v.waktu && v.waktu.startsWith(todayIso)));
-      const qrVisits = logKunjungan.filter(v => v.metode && v.metode.toLowerCase().includes('qr'));
-
-      document.getElementById('stat-today-count').textContent = todayVisits.length;
-      document.getElementById('stat-db-count').textContent = masterAnggota.length;
-      document.getElementById('stat-qr-count').textContent = qrVisits.length;
-      document.getElementById('badge-total-anggota').textContent = masterAnggota.length;
-      document.getElementById('badge-total-kunjungan').textContent = logKunjungan.length;
-      document.getElementById('db-table-count').textContent = masterAnggota.length;
-
-      // Tampilkan atau sembunyikan hint import Excel di tab Kasir
-      document.getElementById('empty-db-hint').classList.toggle('hidden', masterAnggota.length > 0);
-
-      renderRecentVisits();
-      renderDatabaseTable();
-      renderVisitsTable();
-      renderCardSelector();
-      updateSyncBadge();
-    }
-
-    function renderRecentVisits() {
-      const container = document.getElementById('recent-visits-list');
-      const recent = logKunjungan.slice(0, 5);
-
-      if (recent.length === 0) {
-        container.innerHTML = `<p class="text-xs text-slate-400 text-center py-6">Belum ada kunjungan dicatat hari ini.</p>`;
-        return;
-      }
-
-      container.innerHTML = recent.map(v => `
-        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-between gap-3">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2">
-              <span class="font-bold text-xs text-slate-800 truncate">${escapeHtml(v.nama)}</span>
-              <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-100 text-emerald-700">${escapeHtml(v.metode)}</span>
-            </div>
-            <p class="text-[11px] font-semibold text-kdmp-700 truncate mt-0.5">${escapeHtml(v.ringkasanBarang || '-')}</p>
-            <p class="text-[10px] font-mono text-slate-500 mt-0.5">NIK: ${escapeHtml(v.nik)} ${v.kk ? '• KK: ' + escapeHtml(v.kk) : ''} • ${escapeHtml(v.waktu.split(' ')[1] || v.waktu)}</p>
-          </div>
-          <span class="text-xs font-bold shrink-0 ${v.synced ? 'text-emerald-600' : 'text-amber-500'}" title="${v.synced ? 'Tersimpan di Google Sheets' : 'Tersimpan di perangkat'}">
-            ${v.synced ? '✓ Cloud' : '● Lokal'}
-          </span>
-        </div>
-      `).join('');
-    }
-
-    function renderDatabaseTable() {
-      const tbody = document.getElementById('database-table-body');
-      const filter = document.getElementById('db-filter-input').value.trim().toLowerCase();
-
-      const filtered = masterAnggota.filter(a =>
-        a.nama.toLowerCase().includes(filter) ||
-        a.nik.includes(filter) ||
-        (a.kk && a.kk.includes(filter)) ||
-        a.alamat.toLowerCase().includes(filter)
-      ).slice(0, 100);
-
-      updateBulkDeleteDbUI(filtered);
-
-      if (filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400">Tidak ada data anggota yang cocok.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = filtered.map(a => {
-        const isChecked = selectedDbNiks.has(a.nik) ? 'checked' : '';
-        return `
-        <tr class="hover:bg-slate-50 ${isChecked ? 'bg-rose-50/40' : ''}">
-          <td class="py-3 px-4">
-            <input type="checkbox" ${isChecked} onchange="toggleDbRowSelection('${a.nik}', this.checked)" class="w-4 h-4 rounded text-kdmp-600 focus:ring-kdmp-500 cursor-pointer" />
-          </td>
-          <td class="py-3 px-4 font-mono text-xs text-slate-600">
-            <div>NIK: ${escapeHtml(a.nik)}</div>
-            ${a.kk ? `<div class="text-[11px] text-slate-400">KK: ${escapeHtml(a.kk)}</div>` : ''}
-          </td>
-          <td class="py-3 px-4 font-bold text-slate-800">${escapeHtml(a.nama)}</td>
-          <td class="py-3 px-4 text-xs">${a.jk === 'PEREMPUAN' ? 'P' : 'L'}</td>
-          <td class="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">${escapeHtml(a.alamat)}</td>
-          <td class="py-3 px-4">
-            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${String(a.status || '').toLowerCase().includes('umum') ? 'bg-blue-50 text-blue-700' : 'bg-emerald-50 text-emerald-700'}">
-              ${escapeHtml(a.status || 'Anggota')}
-            </span>
-          </td>
-          <td class="py-3 px-4 text-right">
-            <div class="inline-flex items-center justify-end gap-1.5">
-              <button onclick='quickUseFromDb(${JSON.stringify(a).replace(/'/g, "&#39;")})' class="px-3 py-1.5 rounded-lg bg-kdmp-600 hover:bg-kdmp-700 text-white text-xs font-semibold" title="Pilih untuk transaksi kasir">
-                Input Belanja
-              </button>
-              <button onclick='openAnggotaModal(${JSON.stringify(a).replace(/'/g, "&#39;")})' class="p-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-700 transition" title="Edit Data">
-                <i data-lucide="pencil" class="w-4 h-4"></i>
-              </button>
-              <button onclick='promptDeleteAnggota(${JSON.stringify(a).replace(/'/g, "&#39;")})' class="p-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-600 transition" title="Hapus Data">
-                <i data-lucide="trash-2" class="w-4 h-4"></i>
-              </button>
-            </div>
-          </td>
-        </tr>
-      `;
-      }).join('');
-
-      lucide.createIcons();
-    }
-
-    function quickUseFromDb(person) {
-      switchTab('kasir');
-      selectPersonToForm(person, 'Database Anggota');
-    }
-
-    function renderVisitsTable() {
-      const tbody = document.getElementById('visits-table-body');
-      if (logKunjungan.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="7" class="py-8 text-center text-slate-400">Belum ada riwayat kunjungan belanja.</td></tr>`;
-        return;
-      }
-
-      tbody.innerHTML = logKunjungan.slice(0, 150).map(v => `
-        <tr class="hover:bg-slate-50">
-          <td class="py-3 px-4 text-xs font-mono text-slate-600 whitespace-nowrap">${escapeHtml(v.waktu)}</td>
-          <td class="py-3 px-4 font-mono text-xs text-slate-700">
-            <div>NIK: ${escapeHtml(v.nik)}</div>
-            ${v.kk ? `<div class="text-[11px] text-slate-400">KK: ${escapeHtml(v.kk)}</div>` : ''}
-          </td>
-          <td class="py-3 px-4 font-bold text-slate-800">${escapeHtml(v.nama)}</td>
-          <td class="py-3 px-4 text-xs font-semibold text-kdmp-700">${escapeHtml(v.ringkasanBarang || '-')}</td>
-          <td class="py-3 px-4 text-xs text-slate-600 max-w-xs truncate">${escapeHtml(v.alamat)}</td>
-          <td class="py-3 px-4"><span class="px-2 py-0.5 rounded-full text-xs bg-slate-100 text-slate-700 font-medium">${escapeHtml(v.metode)}</span></td>
-          <td class="py-3 px-4 text-xs font-bold ${v.synced ? 'text-emerald-600' : 'text-amber-500'}">
-            ${v.synced ? '✓ Tersinkron' : '● Menunggu Sync'}
-          </td>
-        </tr>
-      `).join('');
-    }
-
-    // =========================================================================
-    // CRUD MASTER ANGGOTA (CREATE, UPDATE, DELETE + BULK DELETE + SYNC)
-    // =========================================================================
-    let pendingDeleteNiks = [];
-
-    function toggleDbRowSelection(nik, isChecked) {
-      if (isChecked) {
-        selectedDbNiks.add(nik);
-      } else {
-        selectedDbNiks.delete(nik);
-      }
-      renderDatabaseTable();
-    }
-
-    function toggleSelectAllDb(isChecked) {
-      const filter = document.getElementById('db-filter-input').value.trim().toLowerCase();
-      const filtered = masterAnggota.filter(a =>
-        a.nama.toLowerCase().includes(filter) ||
-        a.nik.includes(filter) ||
-        (a.kk && a.kk.includes(filter)) ||
-        a.alamat.toLowerCase().includes(filter)
-      ).slice(0, 100);
-
-      filtered.forEach(a => {
-        if (isChecked) {
-          selectedDbNiks.add(a.nik);
-        } else {
-          selectedDbNiks.delete(a.nik);
-        }
-      });
-      renderDatabaseTable();
-    }
-
-    function updateBulkDeleteDbUI(filteredList) {
-      const btn = document.getElementById('btn-bulk-delete-db');
-      const countEl = document.getElementById('db-selected-count');
-      const masterChk = document.getElementById('db-select-all-checkbox');
-
-      // Bersihkan NIK yang sudah tidak ada di masterAnggota
-      const validNiks = new Set(masterAnggota.map(a => a.nik));
-      for (const nik of selectedDbNiks) {
-        if (!validNiks.has(nik)) selectedDbNiks.delete(nik);
-      }
-
-      const count = selectedDbNiks.size;
-      if (countEl) countEl.textContent = count;
-
-      if (btn) {
-        if (count > 0) {
-          btn.classList.remove('hidden');
-          btn.classList.add('inline-flex');
-        } else {
-          btn.classList.add('hidden');
-          btn.classList.remove('inline-flex');
-        }
-      }
-
-      if (masterChk) {
-        if (filteredList.length > 0 && filteredList.every(a => selectedDbNiks.has(a.nik))) {
-          masterChk.checked = true;
-          masterChk.indeterminate = false;
-        } else if (filteredList.some(a => selectedDbNiks.has(a.nik))) {
-          masterChk.checked = false;
-          masterChk.indeterminate = true;
-        } else {
-          masterChk.checked = false;
-          masterChk.indeterminate = false;
-        }
-      }
-    }
-
-    function openAnggotaModal(person = null) {
-      const titleEl = document.getElementById('modal-crud-title');
-      const oldNikEl = document.getElementById('crud-old-nik');
-      const nikEl = document.getElementById('crud-nik');
-      const kkEl = document.getElementById('crud-kk');
-      const namaEl = document.getElementById('crud-nama');
-      const jkEl = document.getElementById('crud-jk');
-      const statusEl = document.getElementById('crud-status');
-      const alamatEl = document.getElementById('crud-alamat');
-
-      if (person) {
-        titleEl.textContent = 'Edit Data Warga / Anggota';
-        oldNikEl.value = person.nik || '';
-        nikEl.value = person.nik || '';
-        kkEl.value = person.kk || '';
-        namaEl.value = (person.nama || '').toUpperCase();
-        jkEl.value = normalizeGender(person.jk) || 'LAKI-LAKI';
-        statusEl.value = String(person.status || '').toLowerCase().includes('umum') ? 'Masyarakat Umum' : 'Anggota';
-        alamatEl.value = (person.alamat || '').toUpperCase();
-      } else {
-        titleEl.textContent = 'Tambah Warga / Anggota Baru';
-        oldNikEl.value = '';
-        nikEl.value = '';
-        kkEl.value = '';
-        namaEl.value = '';
-        jkEl.value = 'LAKI-LAKI';
-        statusEl.value = 'Anggota';
-        alamatEl.value = '';
-      }
-
-      openModal('modal-anggota-crud');
-      lucide.createIcons();
-      setTimeout(() => nikEl.focus(), 50);
-    }
-
-    async function handleSaveAnggotaCrud(e) {
-      e.preventDefault();
-      const oldNik = document.getElementById('crud-old-nik').value.trim();
-      const nik = document.getElementById('crud-nik').value.trim();
-      const kk = document.getElementById('crud-kk').value.trim();
-      const nama = document.getElementById('crud-nama').value.trim().toUpperCase();
-      const jk = document.getElementById('crud-jk').value;
-      const status = document.getElementById('crud-status').value;
-      const alamat = document.getElementById('crud-alamat').value.trim().toUpperCase();
-
-      if (!nik || !nama) {
-        showToast('NIK dan Nama Lengkap wajib diisi!', 'error');
-        return;
-      }
-
-      // Cek duplikasi NIK jika tambah baru atau mengganti NIK
-      if ((!oldNik || oldNik !== nik) && masterAnggota.some(a => a.nik === nik)) {
-        showToast(`NIK ${nik} sudah terdaftar pada warga lain!`, 'error');
-        return;
-      }
-
-      const updatedObj = { nik, kk, nama, jk, alamat, status };
-
-      if (oldNik) {
-        const idx = masterAnggota.findIndex(a => a.nik === oldNik);
-        if (idx >= 0) {
-          masterAnggota[idx] = updatedObj;
-        } else {
-          masterAnggota.unshift(updatedObj);
-        }
-        // Perbarui juga pilihan kartu QR jika NIK berubah
-        if (selectedCardNiks.has(oldNik)) {
-          selectedCardNiks.delete(oldNik);
-          selectedCardNiks.add(nik);
-        }
-      } else {
-        masterAnggota.unshift(updatedObj);
-      }
-
-      saveLocalData();
-      refreshAllUI();
-      closeModal('modal-anggota-crud');
-      showToast(oldNik ? `Data ${nama} berhasil diperbarui.` : `Warga baru ${nama} berhasil ditambahkan.`, 'success');
-
-      // Sinkronkan perubahan ke Google Sheets
-      if (gasWebAppUrl) {
-        try {
-          await fetch(gasWebAppUrl, {
-            method: 'POST',
-            body: JSON.stringify({
-              action: 'upsert_anggota',
-              oldNik: oldNik || nik,
-              data: updatedObj
-            })
-          });
-        } catch (err) {
-          console.warn('Gagal sinkron edit/tambah anggota ke Sheets:', err);
-        }
-      }
-    }
-
-    function promptDeleteAnggota(person) {
-      pendingDeleteNiks = [person.nik];
-      document.getElementById('delete-target-name').textContent = person.nama;
-      document.getElementById('delete-target-nik').textContent = person.nik;
-      openModal('modal-delete-confirm');
-      lucide.createIcons();
-    }
-
-    function promptBulkDeleteAnggota() {
-      if (selectedDbNiks.size === 0) return;
-      pendingDeleteNiks = Array.from(selectedDbNiks);
-      document.getElementById('delete-target-name').textContent = `${pendingDeleteNiks.length} Data Warga/Anggota Terpilih`;
-      document.getElementById('delete-target-nik').textContent = pendingDeleteNiks.slice(0, 3).join(', ') + (pendingDeleteNiks.length > 3 ? ', ...' : '');
-      openModal('modal-delete-confirm');
-      lucide.createIcons();
-    }
-
-    async function confirmDeleteAnggota() {
-      if (!pendingDeleteNiks || pendingDeleteNiks.length === 0) return;
-      const targets = [...pendingDeleteNiks];
-      const targetSet = new Set(targets);
-      pendingDeleteNiks = [];
-
-      masterAnggota = masterAnggota.filter(a => !targetSet.has(a.nik));
-      targets.forEach(nik => {
-        selectedCardNiks.delete(nik);
-        selectedDbNiks.delete(nik);
-      });
-
-      saveLocalData();
-      refreshAllUI();
-      closeModal('modal-delete-confirm');
-      showToast(`${targets.length} data warga/anggota berhasil dihapus.`, 'success');
-
-      if (gasWebAppUrl) {
-        try {
-          if (targets.length === 1) {
-            await fetch(gasWebAppUrl, {
-              method: 'POST',
-              body: JSON.stringify({
-                action: 'delete_anggota',
-                nik: targets[0]
-              })
-            });
-          } else {
-            await fetch(gasWebAppUrl, {
-              method: 'POST',
-              body: JSON.stringify({
-                action: 'bulk_delete_anggota',
-                niks: targets
-              })
-            });
-          }
-        } catch (err) {
-          console.warn('Gagal hapus anggota di Sheets:', err);
-        }
-      }
-    }
-
-    // =========================================================================
-    // 8. SINKRONISASI GOOGLE SHEETS (FETCH, PUSH, SYNC & SETTINGS)
-    // =========================================================================
-    function updateSyncBadge(status = null) {
-      const dot = document.getElementById('sync-dot');
-      const text = document.getElementById('sync-text');
-      const pendingCount = logKunjungan.filter(v => !v.synced).length;
-      const pendingStatEl = document.getElementById('stat-pending-sync');
-      if (pendingStatEl) pendingStatEl.textContent = pendingCount;
-
-      if (!gasWebAppUrl) {
-        dot.className = 'w-2 h-2 rounded-full bg-amber-400';
-        text.textContent = 'Mode Lokal (Offline Ready)';
-        return;
-      }
-
-      if (status === 'syncing') {
-        dot.className = 'w-2 h-2 rounded-full bg-sky-400 animate-ping';
-        text.textContent = 'Menyinkronkan...';
-      } else if (status === 'error') {
-        dot.className = 'w-2 h-2 rounded-full bg-rose-400';
-        text.textContent = `Gagal Sync (${pendingCount} antrean)`;
-      } else {
-        dot.className = pendingCount > 0 ? 'w-2 h-2 rounded-full bg-amber-400' : 'w-2 h-2 rounded-full bg-emerald-400';
-        text.textContent = pendingCount > 0 ? `Terhubung (${pendingCount} antrean)` : 'Terhubung Google Sheets';
-      }
-    }
-
-    function updateSpreadsheetLinkUI() {
-      const box = document.getElementById('spreadsheet-link-box');
-      const link = document.getElementById('spreadsheet-direct-link');
-      if (box && link) {
-        if (spreadsheetDirectUrl) {
-          box.classList.remove('hidden');
-          link.href = spreadsheetDirectUrl;
-        } else {
-          box.classList.add('hidden');
-        }
-      }
-    }
-
-    async function saveGasSettings() {
-      const urlVal = document.getElementById('gas-url-input').value.trim();
-      gasWebAppUrl = urlVal;
-      localStorage.setItem(STORAGE_KEY_GAS_URL, gasWebAppUrl);
-      closeModal('modal-settings');
-      updateSyncBadge();
-
-      if (gasWebAppUrl) {
-        showToast('Menghubungkan & menarik data dari Google Sheets...', 'info');
-        await fetchDataFromGoogleSheets(false);
-        await syncPendingVisits();
-      } else {
-        showToast('URL Google Sheets dikosongkan (Mode Lokal aktif).', 'info');
-      }
-    }
-
-    async function fetchDataFromGoogleSheets(silent = false) {
-      if (!gasWebAppUrl) return;
-      updateSyncBadge('syncing');
-
-      try {
-        const res = await fetch(gasWebAppUrl);
-        const json = await res.json();
-
-        if (json.status === 'success') {
-          if (json.spreadsheetUrl) {
-            spreadsheetDirectUrl = json.spreadsheetUrl;
-            localStorage.setItem(STORAGE_KEY_SHEET_URL, spreadsheetDirectUrl);
-            updateSpreadsheetLinkUI();
-          }
-
-          // Gabungkan Master Anggota dari Cloud ke Lokal
-          if (Array.isArray(json.anggota) && json.anggota.length > 0) {
-            const localMap = new Map(masterAnggota.map(a => [a.nik, a]));
-            json.anggota.forEach(cloudPerson => {
-              if (cloudPerson.nik) {
-                localMap.set(cloudPerson.nik, cloudPerson);
-              }
-            });
-            masterAnggota = Array.from(localMap.values());
-          }
-
-          // Gabungkan Log Kunjungan dari Cloud ke Lokal
-          if (Array.isArray(json.kunjungan) && json.kunjungan.length > 0) {
-            const visitMap = new Map(logKunjungan.map(v => [v.id, v]));
-            json.kunjungan.forEach(cloudVisit => {
-              if (cloudVisit.id && !visitMap.has(cloudVisit.id)) {
-                visitMap.set(cloudVisit.id, {
-                  ...cloudVisit,
-                  tanggalIso: cloudVisit.waktu ? cloudVisit.waktu.slice(0, 10) : '',
-                  timestamp: cloudVisit.waktu ? new Date(cloudVisit.waktu.replace(' ', 'T')).getTime() : Date.now(),
-                  synced: true
-                });
-              } else if (cloudVisit.id && visitMap.has(cloudVisit.id)) {
-                visitMap.get(cloudVisit.id).synced = true;
-              }
-            });
-            logKunjungan = Array.from(visitMap.values()).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-          }
-
-          saveLocalData();
-          refreshAllUI();
-          updateSyncBadge('connected');
-          if (!silent) showToast('Data berhasil disinkronkan dengan Google Sheets!', 'success');
-        } else {
-          throw new Error(json.message || 'Respon tidak valid dari Apps Script');
-        }
-      } catch (err) {
-        console.error('Gagal mengambil data dari Google Sheets:', err);
-        updateSyncBadge('error');
-        if (!silent) showToast('Gagal terhubung ke Google Sheets. Periksa URL / izin akses deployment.', 'error');
-      }
-    }
-
-    async function pushVisitToGoogleSheets(visitObj) {
-      if (!gasWebAppUrl) return;
-      updateSyncBadge('syncing');
-
-      try {
-        const res = await fetch(gasWebAppUrl, {
-          method: 'POST',
-          body: JSON.stringify({ action: 'save_visit', data: visitObj })
-        });
-        const json = await res.json();
-
-        if (json.status === 'success') {
-          const target = logKunjungan.find(v => v.id === visitObj.id);
-          if (target) target.synced = true;
-          if (json.spreadsheetUrl) {
-            spreadsheetDirectUrl = json.spreadsheetUrl;
-            localStorage.setItem(STORAGE_KEY_SHEET_URL, spreadsheetDirectUrl);
-            updateSpreadsheetLinkUI();
-          }
-          saveLocalData();
-          refreshAllUI();
-          updateSyncBadge('connected');
-        } else {
-          throw new Error(json.message || 'Gagal menyimpan ke Sheets');
-        }
-      } catch (err) {
-        console.warn('Kunjungan disimpan lokal, akan disinkronkan ulang nanti:', err);
-        updateSyncBadge('error');
-      }
-    }
-
-    async function syncPendingVisits() {
-      if (!gasWebAppUrl) {
-        showToast('URL Google Sheets belum diatur.', 'warning');
-        return;
-      }
-
-      const unsynced = logKunjungan.filter(v => !v.synced);
-      if (unsynced.length === 0) {
-        await fetchDataFromGoogleSheets(false);
-        return;
-      }
-
-      showToast(`Menyinkronkan ${unsynced.length} transaksi tertunda...`, 'info');
-      for (const item of unsynced) {
-        await pushVisitToGoogleSheets(item);
-      }
-      refreshAllUI();
-      showToast('Sinkronisasi antrean selesai!', 'success');
-    }
-
-    function openModal(id) {
-      const m = document.getElementById(id);
-      m.classList.remove('hidden');
-      m.classList.add('flex');
-    }
-
-    function closeModal(id) {
-      const m = document.getElementById(id);
-      m.classList.add('hidden');
-      m.classList.remove('flex');
-    }
-
-    function showToast(message, type = 'info') {
-      const container = document.getElementById('toast-container');
-      const colors = {
-        success: 'bg-emerald-800 text-white border-emerald-600',
-        error: 'bg-rose-800 text-white border-rose-600',
-        warning: 'bg-amber-700 text-white border-amber-500',
-        info: 'bg-slate-800 text-white border-slate-600'
-      };
-
-      const toast = document.createElement('div');
-      toast.className = `${colors[type] || colors.info} border px-4 py-3 rounded-xl shadow-lg text-xs sm:text-sm font-medium pointer-events-auto transition-all duration-300 flex items-center justify-between gap-3`;
-      toast.innerHTML = `<span>${escapeHtml(message)}</span>`;
-      container.appendChild(toast);
-
-      setTimeout(() => {
-        toast.style.opacity = '0';
-        setTimeout(() => toast.remove(), 300);
-      }, 3500);
-    }
-
-    function normalizeGender(raw) {
-      const val = String(raw || '').trim().toUpperCase();
-      if (val.startsWith('P') || val.includes('WANITA') || val.includes('PEREMPUAN')) return 'PEREMPUAN';
-      if (val.startsWith('L') || val.includes('PRIA') || val.includes('LAKI')) return 'LAKI-LAKI';
-      return '';
-    }
-
-    function formatDateTimeIndonesia(date) {
-      const pad = (n) => String(n).padStart(2, '0');
-      return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
-    }
-
-    function escapeHtml(str) {
-      return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
     }
   </script>
 </body>
