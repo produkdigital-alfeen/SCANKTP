@@ -55,6 +55,23 @@
     ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
     ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
 
+    /* Animasi garis laser pemindai QR & efek deteksi berhasil */
+    @keyframes scanLaser {
+      0%, 100% { top: 12%; opacity: 0.4; }
+      50% { top: 86%; opacity: 1; }
+    }
+    .qr-laser-line {
+      animation: scanLaser 1.8s ease-in-out infinite;
+    }
+    @keyframes popSuccess {
+      0% { transform: scale(0.75); opacity: 0; }
+      70% { transform: scale(1.06); opacity: 1; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .animate-pop-success {
+      animation: popSuccess 0.28s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
     /* Styling khusus saat mode Cetak Kartu (Print) */
     @media print {
       body * {
@@ -212,7 +229,57 @@
             <!-- Area Kamera QR Scanner (Tersembunyi secara default sampai diklik) -->
             <div id="qr-scanner-wrapper" class="hidden p-4 bg-slate-900 text-white border-b border-slate-200">
               <div class="max-w-sm mx-auto space-y-3">
-                <div id="qr-reader" class="rounded-xl overflow-hidden border-2 border-emerald-400 bg-black min-h-[220px]"></div>
+                <!-- Viewport Kamera HD + Viewfinder + Overlay Konfirmasi Deteksi -->
+                <div id="qr-viewport-container" onclick="triggerManualRefocus()" title="Ketuk layar kamera untuk fokus ulang" class="relative rounded-2xl overflow-hidden border-2 border-emerald-400/80 bg-black min-h-[250px] aspect-[4/3] flex items-center justify-center cursor-pointer shadow-lg transition-all duration-200">
+                  
+                  <!-- Video Stream Native Hardware Accelerated (60 FPS) -->
+                  <video id="qr-video-element" playsinline autoplay muted class="hidden w-full h-full object-cover"></video>
+                  
+                  <!-- Fallback Container HTML5-QRCode (Jika browser tidak mendukung BarcodeDetector) -->
+                  <div id="qr-reader" class="w-full"></div>
+
+                  <!-- Bingkai Bidik (Viewfinder) & Garis Laser Aktif -->
+                  <div id="qr-viewfinder-overlay" class="pointer-events-none absolute inset-0 flex flex-col items-center justify-center p-4">
+                    <div class="relative w-48 h-48 sm:w-52 sm:h-52">
+                      <!-- Sudut Bingkai Hijau -->
+                      <span class="absolute top-0 left-0 w-7 h-7 border-t-4 border-l-4 border-emerald-400 rounded-tl-xl"></span>
+                      <span class="absolute top-0 right-0 w-7 h-7 border-t-4 border-r-4 border-emerald-400 rounded-tr-xl"></span>
+                      <span class="absolute bottom-0 left-0 w-7 h-7 border-b-4 border-l-4 border-emerald-400 rounded-bl-xl"></span>
+                      <span class="absolute bottom-0 right-0 w-7 h-7 border-b-4 border-r-4 border-emerald-400 rounded-br-xl"></span>
+                      <!-- Garis Laser Scan -->
+                      <div class="qr-laser-line absolute left-2 right-2 h-0.5 bg-gradient-to-r from-transparent via-emerald-400 to-transparent shadow-[0_0_10px_#34d399]"></div>
+                    </div>
+                    <span id="qr-engine-badge" class="mt-3 px-2.5 py-0.5 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 text-[10px] font-semibold text-emerald-300">
+                      Kamera HD • Ketuk layar untuk fokus
+                    </span>
+                  </div>
+
+                  <!-- TANDA BERHASIL TERDETEKSI (Overlay Hijau + Centang + Identitas) -->
+                  <div id="qr-success-overlay" class="hidden absolute inset-0 bg-emerald-600/95 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center z-20">
+                    <div class="animate-pop-success flex flex-col items-center">
+                      <div class="w-16 h-16 rounded-full bg-white text-emerald-600 flex items-center justify-center shadow-xl mb-2.5">
+                        <i data-lucide="check" class="w-10 h-10 stroke-[3]"></i>
+                      </div>
+                      <p class="text-sm sm:text-base font-extrabold tracking-wide text-white uppercase">QR Berhasil Terdeteksi!</p>
+                      <p id="qr-detected-name" class="mt-1 text-xs sm:text-sm font-bold text-emerald-100 uppercase line-clamp-1"></p>
+                      <p id="qr-detected-nik" class="text-[11px] font-mono text-emerald-200"></p>
+                    </div>
+                  </div>
+
+                  <!-- TANDA QR TIDAK DIKENALI (Peringatan Cepat) -->
+                  <div id="qr-invalid-overlay" class="hidden absolute inset-0 bg-amber-600/90 backdrop-blur-sm flex flex-col items-center justify-center p-4 text-center z-20">
+                    <i data-lucide="alert-circle" class="w-10 h-10 text-white mb-1.5"></i>
+                    <p class="text-xs sm:text-sm font-extrabold text-white">Bukan QR Kartu KDMP</p>
+                    <p class="text-[11px] text-amber-100 mt-0.5">Arahkan ke QR Code pada Kartu Anggota / Umum</p>
+                  </div>
+                </div>
+
+                <!-- Kontrol Zoom Lensa (Muncul otomatis jika HP mendukung Zoom) -->
+                <div id="camera-zoom-wrapper" class="hidden flex items-center gap-2.5 bg-slate-800/90 px-3 py-2 rounded-xl border border-slate-700">
+                  <i data-lucide="zoom-in" class="w-4 h-4 text-emerald-400 shrink-0"></i>
+                  <input type="range" id="camera-zoom-slider" min="1" max="3" step="0.1" value="1" oninput="setCameraZoom(this.value)" class="w-full accent-emerald-400 cursor-pointer h-1.5 bg-slate-600 rounded-lg" />
+                  <span id="camera-zoom-value" class="text-[11px] font-mono font-bold text-emerald-300 w-9 text-right">1.0x</span>
+                </div>
                 
                 <!-- Pesan Bantuan Jika Izin Kamera Ditolak di Android -->
                 <div id="camera-permission-help" class="hidden p-3 rounded-xl bg-rose-950/90 border border-rose-500/60 text-xs text-rose-100 space-y-1.5">
@@ -303,7 +370,7 @@
 
         <!-- Kolom Kanan: Form Konfirmasi & Input Warga Baru (5 Kolom) -->
         <div class="lg:col-span-5">
-          <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden sticky top-28">
+          <div id="kasir-form-card" class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden sticky top-28 transition-all duration-300">
             <div class="p-4 sm:p-5 bg-kdmp-800 text-white flex items-center justify-between">
               <div>
                 <h2 class="font-bold text-base flex items-center gap-2">
@@ -856,6 +923,10 @@
     let selectedCardNiks = new Set();
     let selectedDbNiks = new Set();
     let html5QrCode = null;
+    let nativeVideoStream = null;
+    let nativeScanRafId = null;
+    let nativeBarcodeDetector = null;
+    let isUsingNativeScanner = false;
     let isScanning = false;
     let isProcessingScan = false;
     let isTorchOn = false;
@@ -895,8 +966,46 @@
     }
 
     // =========================================================================
-    // 6. SOLUSI 2: PEMINDAI QR CODE KAMERA & GALERI FOTO (HTML5-QRCODE TURBO)
+    // 6. SOLUSI 2: PEMINDAI QR CODE ULTRA-RESPONSIVE (NATIVE HD + FALLBACK)
     // =========================================================================
+    function playScanFeedbackSound(isSuccess = true) {
+      try {
+        // Getar HP Android jika didukung
+        if (navigator.vibrate) {
+          navigator.vibrate(isSuccess ? [75, 40, 110] : [160]);
+        }
+
+        // Suara Beep Kasir via Web Audio API (Tanpa file audio eksternal)
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+
+        if (isSuccess) {
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(987.77, ctx.currentTime); // B5
+          osc.frequency.setValueAtTime(1318.51, ctx.currentTime + 0.07); // E6
+          gain.gain.setValueAtTime(0.18, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
+          osc.start(ctx.currentTime);
+          osc.stop(ctx.currentTime + 0.22);
+        } else {
+          osc.type = 'triangle';
+          osc.frequency.setValueAtTime(260, ctx.currentTime);
+          gain.gain.setValueAtTime(0.15, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.2);
+          osc.start(ctx.currentTime);
+          osc.stop(ctx.currentTime + 0.2);
+        }
+      } catch (e) {
+        // Abaikan jika browser memblokir autoplay audio
+      }
+    }
+
     function toggleQrScanner() {
       if (isScanning) {
         stopQrScanner();
@@ -905,23 +1014,53 @@
       }
     }
 
+    async function getNativeQrDetector() {
+      if (nativeBarcodeDetector) return nativeBarcodeDetector;
+      if ('BarcodeDetector' in window) {
+        try {
+          const supported = await window.BarcodeDetector.getSupportedFormats();
+          if (supported.includes('qr_code')) {
+            nativeBarcodeDetector = new window.BarcodeDetector({ formats: ['qr_code'] });
+            return nativeBarcodeDetector;
+          }
+        } catch (e) {
+          console.warn('BarcodeDetector tidak tersedia:', e);
+        }
+      }
+      return null;
+    }
+
     async function startQrScanner(cameraIdOverride = null) {
       const wrapper = document.getElementById('qr-scanner-wrapper');
+      const viewport = document.getElementById('qr-viewport-container');
+      const videoEl = document.getElementById('qr-video-element');
+      const readerEl = document.getElementById('qr-reader');
+      const viewfinderOverlay = document.getElementById('qr-viewfinder-overlay');
+      const successOverlay = document.getElementById('qr-success-overlay');
+      const invalidOverlay = document.getElementById('qr-invalid-overlay');
+      const engineBadge = document.getElementById('qr-engine-badge');
       const btnLabel = document.getElementById('scanner-btn-label');
       const helpBox = document.getElementById('camera-permission-help');
       const errorDetail = document.getElementById('camera-error-detail');
       const activeCamLabel = document.getElementById('camera-active-label');
       const switchCamBtn = document.getElementById('btn-switch-camera');
       const torchBtn = document.getElementById('btn-toggle-torch');
+      const zoomWrapper = document.getElementById('camera-zoom-wrapper');
 
       wrapper.classList.remove('hidden');
       helpBox.classList.add('hidden');
+      successOverlay.classList.add('hidden');
+      invalidOverlay.classList.add('hidden');
+      viewfinderOverlay.classList.remove('hidden');
+      viewport.classList.remove('border-emerald-300', 'ring-4', 'ring-emerald-400/50');
+      viewport.classList.add('border-emerald-400/80');
       torchBtn.classList.add('hidden');
+      zoomWrapper.classList.add('hidden');
       isTorchOn = false;
       isProcessingScan = false;
       btnLabel.textContent = 'Membuka Kamera...';
 
-      // Cek apakah dibuka via protokol non-aman (file:// atau http:// non-localhost)
+      // Cek HTTPS / Secure Context
       if (!window.isSecureContext && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1') {
         helpBox.classList.remove('hidden');
         errorDetail.textContent = 'Browser memblokir kamera karena halaman dibuka tanpa HTTPS (misalnya dibuka langsung dari file penyimpanan HP).';
@@ -930,7 +1069,85 @@
         return;
       }
 
-      // Inisialisasi instance dengan akselerasi hardware native BarcodeDetector & khusus QR_CODE saja
+      const detector = await getNativeQrDetector();
+
+      // JALUR 1: NATIVE HARDWARE BARCODE DETECTOR (60 FPS HD - SUPER RESPONSIVE)
+      if (detector && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        try {
+          const videoConstraints = cameraIdOverride
+            ? {
+                deviceId: { exact: cameraIdOverride },
+                width: { ideal: 1920, min: 640 },
+                height: { ideal: 1080, min: 480 }
+              }
+            : {
+                facingMode: { ideal: "environment" },
+                width: { ideal: 1920, min: 640 },
+                height: { ideal: 1080, min: 480 }
+              };
+
+          nativeVideoStream = await navigator.mediaDevices.getUserMedia({
+            video: videoConstraints,
+            audio: false
+          });
+
+          readerEl.classList.add('hidden');
+          videoEl.classList.remove('hidden');
+          videoEl.srcObject = nativeVideoStream;
+          await videoEl.play();
+
+          isUsingNativeScanner = true;
+          isScanning = true;
+          btnLabel.textContent = 'Tutup Kamera QR';
+          activeCamLabel.textContent = 'Kamera HD Aktif • Arahkan ke QR';
+          engineBadge.textContent = 'Turbo HD 60FPS • Ketuk layar untuk fokus';
+
+          const track = nativeVideoStream.getVideoTracks()[0];
+          setupTrackEnhancements(track);
+
+          // Loop deteksi real-time menggunakan requestAnimationFrame
+          let lastDetectTime = 0;
+          const scanLoop = async (timestamp) => {
+            if (!isScanning || !isUsingNativeScanner) return;
+            if (!isProcessingScan && videoEl.readyState >= 2 && (timestamp - lastDetectTime >= 35)) {
+              lastDetectTime = timestamp;
+              try {
+                const barcodes = await detector.detect(videoEl);
+                if (barcodes && barcodes.length > 0 && barcodes[0].rawValue) {
+                  handleQrDecoded(barcodes[0].rawValue);
+                  return;
+                }
+              } catch (e) {
+                // Abaikan error frame tunggal
+              }
+            }
+            nativeScanRafId = requestAnimationFrame(scanLoop);
+          };
+          nativeScanRafId = requestAnimationFrame(scanLoop);
+
+          // Enumerasi kamera di latar belakang untuk tombol Ganti Kamera
+          if (availableCameras.length === 0) {
+            navigator.mediaDevices.enumerateDevices().then(devs => {
+              availableCameras = devs.filter(d => d.kind === 'videoinput').map((d, i) => ({
+                id: d.deviceId,
+                label: d.label || `Kamera ${i + 1}`
+              }));
+              if (availableCameras.length > 1) switchCamBtn.classList.remove('hidden');
+            }).catch(() => {});
+          } else if (availableCameras.length > 1) {
+            switchCamBtn.classList.remove('hidden');
+          }
+          return;
+        } catch (nativeErr) {
+          console.warn('Native HD stream gagal, beralih ke HTML5-QRCode:', nativeErr);
+        }
+      }
+
+      // JALUR 2: FALLBACK HTML5-QRCODE (30 FPS)
+      videoEl.classList.add('hidden');
+      readerEl.classList.remove('hidden');
+      isUsingNativeScanner = false;
+
       if (!html5QrCode) {
         const formats = typeof Html5QrcodeSupportedFormats !== 'undefined'
           ? [Html5QrcodeSupportedFormats.QR_CODE]
@@ -942,91 +1159,149 @@
         });
       }
 
-      // Konfigurasi FPS tinggi (25 FPS) + kotak pindai lebar + resolusi optimal agar fokus instan
       const qrConfig = {
-        fps: 25,
-        qrbox: (viewfinderWidth, viewfinderHeight) => {
-          const minEdge = Math.min(viewfinderWidth, viewfinderHeight);
-          const boxSize = Math.max(180, Math.floor(minEdge * 0.78));
-          return { width: boxSize, height: boxSize };
+        fps: 30,
+        qrbox: (w, h) => {
+          const size = Math.max(190, Math.floor(Math.min(w, h) * 0.78));
+          return { width: size, height: size };
         },
-        aspectRatio: 1.333333,
         disableFlip: false,
         videoConstraints: {
           facingMode: "environment",
           width: { ideal: 1280 },
-          height: { ideal: 720 },
-          focusMode: { ideal: "continuous" }
+          height: { ideal: 720 }
         }
       };
 
       const onScanSuccess = (decodedText) => {
         if (isProcessingScan) return;
-        isProcessingScan = true;
         handleQrDecoded(decodedText);
       };
-      const onScanError = () => { /* Abaikan frame kosong */ };
 
       try {
-        // 1. Langsung start kamera belakang tanpa menunggu getCameras() agar buka kamera jauh lebih cepat
         const cameraTarget = cameraIdOverride ? cameraIdOverride : { facingMode: "environment" };
-        await html5QrCode.start(cameraTarget, qrConfig, onScanSuccess, onScanError);
-
+        await html5QrCode.start(cameraTarget, qrConfig, onScanSuccess, () => {});
         isScanning = true;
         btnLabel.textContent = 'Tutup Kamera QR';
         activeCamLabel.textContent = 'Kamera Siap • Arahkan ke QR';
+        engineBadge.textContent = 'Scanner Aktif • Arahkan QR ke kotak';
 
-        // 2. Cek dukungan senter (Torch) & daftar kamera di latar belakang (non-blocking)
         setTimeout(async () => {
           try {
-            const capabilities = html5QrCode.getRunningTrackCameraCapabilities();
-            if (capabilities && capabilities.torchFeature && capabilities.torchFeature().isSupported()) {
-              torchBtn.classList.remove('hidden');
-            }
-          } catch (e) { /* Abaikan jika perangkat tidak mendukung torch */ }
-
+            const caps = html5QrCode.getRunningTrackCameraCapabilities();
+            if (caps?.torchFeature?.().isSupported()) torchBtn.classList.remove('hidden');
+          } catch (e) {}
           if (availableCameras.length === 0) {
             try {
               availableCameras = await Html5Qrcode.getCameras();
-              if (availableCameras.length > 1) {
-                switchCamBtn.classList.remove('hidden');
-              }
-            } catch (e) { /* Abaikan */ }
+              if (availableCameras.length > 1) switchCamBtn.classList.remove('hidden');
+            } catch (e) {}
           } else if (availableCameras.length > 1) {
             switchCamBtn.classList.remove('hidden');
           }
-        }, 150);
-
+        }, 120);
       } catch (err) {
-        console.warn('Percobaan kamera utama gagal, mencoba fallback default:', err);
-        try {
-          await html5QrCode.start({ facingMode: "user" }, { fps: 20, qrbox: 220 }, onScanSuccess, onScanError);
-          isScanning = true;
-          btnLabel.textContent = 'Tutup Kamera QR';
-          activeCamLabel.textContent = 'Kamera Default Aktif';
-        } catch (fallbackErr) {
-          isScanning = false;
-          btnLabel.textContent = 'Buka Kamera Scan QR';
-          helpBox.classList.remove('hidden');
-          errorDetail.textContent = `Detail: ${fallbackErr?.message || fallbackErr || 'Izin kamera ditolak oleh browser.'}`;
-          lucide.createIcons();
-          showToast('Kamera tidak dapat diakses. Gunakan tombol Scan Foto QR atau aktifkan izin kamera.', 'error');
+        isScanning = false;
+        btnLabel.textContent = 'Buka Kamera Scan QR';
+        helpBox.classList.remove('hidden');
+        errorDetail.textContent = `Detail: ${err?.message || err || 'Izin kamera ditolak oleh browser.'}`;
+        lucide.createIcons();
+        showToast('Kamera tidak dapat diakses. Gunakan tombol Scan Foto QR atau aktifkan izin kamera.', 'error');
+      }
+    }
+
+    async function setupTrackEnhancements(track) {
+      if (!track || !track.getCapabilities) return;
+      const torchBtn = document.getElementById('btn-toggle-torch');
+      const zoomWrapper = document.getElementById('camera-zoom-wrapper');
+      const zoomSlider = document.getElementById('camera-zoom-slider');
+      const zoomValue = document.getElementById('camera-zoom-value');
+
+      try {
+        const caps = track.getCapabilities();
+        const advanced = [];
+
+        if (caps.focusMode && caps.focusMode.includes('continuous')) {
+          advanced.push({ focusMode: 'continuous' });
+        }
+        if (caps.exposureMode && caps.exposureMode.includes('continuous')) {
+          advanced.push({ exposureMode: 'continuous' });
+        }
+        if (caps.torch) {
+          torchBtn.classList.remove('hidden');
+        }
+        if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+          const minZ = caps.zoom.min;
+          const maxZ = Math.min(4, caps.zoom.max);
+          const defaultZ = Math.min(maxZ, Math.max(minZ, 1.3)); // Sedikit zoom 1.3x agar QR kartu lebih cepat terbaca
+          zoomSlider.min = minZ;
+          zoomSlider.max = maxZ;
+          zoomSlider.step = caps.zoom.step || 0.1;
+          zoomSlider.value = defaultZ;
+          zoomValue.textContent = `${Number(defaultZ).toFixed(1)}x`;
+          zoomWrapper.classList.remove('hidden');
+          advanced.push({ zoom: defaultZ });
+        }
+
+        if (advanced.length > 0) {
+          await track.applyConstraints({ advanced });
+        }
+      } catch (e) {
+        // Abaikan jika perangkat tidak mendukung pengaturan lanjutan
+      }
+    }
+
+    async function setCameraZoom(val) {
+      const zoomVal = Number(val);
+      document.getElementById('camera-zoom-value').textContent = `${zoomVal.toFixed(1)}x`;
+      if (nativeVideoStream) {
+        const track = nativeVideoStream.getVideoTracks()[0];
+        if (track) {
+          try {
+            await track.applyConstraints({ advanced: [{ zoom: zoomVal }] });
+          } catch (e) {}
         }
       }
     }
 
+    async function triggerManualRefocus() {
+      if (!nativeVideoStream || !isScanning) return;
+      const track = nativeVideoStream.getVideoTracks()[0];
+      const badge = document.getElementById('qr-engine-badge');
+      if (track && track.getCapabilities) {
+        try {
+          const caps = track.getCapabilities();
+          if (caps.focusMode && caps.focusMode.includes('continuous')) {
+            await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+            if (badge) {
+              badge.textContent = 'Memfokuskan ulang kamera...';
+              setTimeout(() => {
+                if (isScanning) badge.textContent = 'Turbo HD 60FPS • Ketuk layar untuk fokus';
+              }, 900);
+            }
+          }
+        } catch (e) {}
+      }
+    }
+
     async function toggleCameraTorch() {
-      if (!html5QrCode || !isScanning) return;
+      if (!isScanning) return;
       const torchBtn = document.getElementById('btn-toggle-torch');
       try {
-        const capabilities = html5QrCode.getRunningTrackCameraCapabilities();
-        if (capabilities && capabilities.torchFeature && capabilities.torchFeature().isSupported()) {
+        if (isUsingNativeScanner && nativeVideoStream) {
+          const track = nativeVideoStream.getVideoTracks()[0];
           isTorchOn = !isTorchOn;
-          await capabilities.torchFeature().apply(isTorchOn);
-          torchBtn.textContent = isTorchOn ? 'Senter: ON' : 'Senter';
-          torchBtn.classList.toggle('bg-amber-500', isTorchOn);
-          torchBtn.classList.toggle('bg-amber-600', !isTorchOn);
+          await track.applyConstraints({ advanced: [{ torch: isTorchOn }] });
+        } else if (html5QrCode) {
+          const capabilities = html5QrCode.getRunningTrackCameraCapabilities();
+          if (capabilities?.torchFeature?.().isSupported()) {
+            isTorchOn = !isTorchOn;
+            await capabilities.torchFeature().apply(isTorchOn);
+          }
         }
+        torchBtn.textContent = isTorchOn ? 'Senter: ON' : 'Senter';
+        torchBtn.classList.toggle('bg-amber-500', isTorchOn);
+        torchBtn.classList.toggle('bg-amber-600', !isTorchOn);
       } catch (e) {
         showToast('Lampu flash tidak didukung pada lensa ini.', 'warning');
       }
@@ -1036,10 +1311,7 @@
       if (availableCameras.length <= 1) return;
       currentCameraIndex = (currentCameraIndex + 1) % availableCameras.length;
       const nextCam = availableCameras[currentCameraIndex];
-      if (html5QrCode && isScanning) {
-        await html5QrCode.stop();
-        isScanning = false;
-      }
+      await stopQrScanner(true);
       await startQrScanner(nextCam.id);
       document.getElementById('camera-active-label').textContent = `Aktif: ${nextCam.label || 'Kamera ' + (currentCameraIndex + 1)}`;
     }
@@ -1052,46 +1324,86 @@
         if (isScanning) {
           await stopQrScanner();
         }
+        showToast('Memindai QR Code dari gambar...', 'info');
+
+        // Coba deteksi cepat dengan Native BarcodeDetector terlebih dahulu
+        const detector = await getNativeQrDetector();
+        if (detector && typeof createImageBitmap !== 'undefined') {
+          try {
+            const bitmap = await createImageBitmap(file);
+            const results = await detector.detect(bitmap);
+            if (results && results.length > 0 && results[0].rawValue) {
+              handleQrDecoded(results[0].rawValue, true);
+              return;
+            }
+          } catch (e) {}
+        }
+
         if (!html5QrCode) {
           html5QrCode = new Html5Qrcode("qr-reader");
         }
-        showToast('Memindai QR Code dari gambar...', 'info');
         const decodedText = await html5QrCode.scanFile(file, false);
-        handleQrDecoded(decodedText);
+        handleQrDecoded(decodedText, true);
       } catch (err) {
         console.error('Gagal memindai QR dari file:', err);
+        playScanFeedbackSound(false);
         showToast('QR Code tidak terbaca pada foto tersebut. Pastikan gambar jelas & tidak blur.', 'error');
       } finally {
         event.target.value = '';
       }
     }
 
-    async function stopQrScanner() {
+    async function stopQrScanner(keepWrapperOpen = false) {
       const wrapper = document.getElementById('qr-scanner-wrapper');
+      const videoEl = document.getElementById('qr-video-element');
       const btnLabel = document.getElementById('scanner-btn-label');
       const torchBtn = document.getElementById('btn-toggle-torch');
+      const zoomWrapper = document.getElementById('camera-zoom-wrapper');
 
-      if (html5QrCode && isScanning) {
+      if (nativeScanRafId) {
+        cancelAnimationFrame(nativeScanRafId);
+        nativeScanRafId = null;
+      }
+
+      if (nativeVideoStream) {
+        nativeVideoStream.getTracks().forEach(track => track.stop());
+        nativeVideoStream = null;
+      }
+
+      if (videoEl) {
+        videoEl.srcObject = null;
+        videoEl.classList.add('hidden');
+      }
+
+      if (html5QrCode && isScanning && !isUsingNativeScanner) {
         try {
           await html5QrCode.stop();
         } catch (e) {
           console.warn('Error saat menghentikan kamera:', e);
         }
       }
+
       isScanning = false;
+      isUsingNativeScanner = false;
       isProcessingScan = false;
       isTorchOn = false;
-      if (torchBtn) torchBtn.classList.add('hidden');
-      if (wrapper) wrapper.classList.add('hidden');
+      if (torchBtn) {
+        torchBtn.classList.add('hidden');
+        torchBtn.textContent = 'Senter';
+      }
+      if (zoomWrapper) zoomWrapper.classList.add('hidden');
+      if (wrapper && !keepWrapperOpen) wrapper.classList.add('hidden');
       if (btnLabel) btnLabel.textContent = 'Buka Kamera Scan QR';
     }
 
-    function handleQrDecoded(decodedText) {
+    function handleQrDecoded(decodedText, fromFile = false) {
+      if (isProcessingScan && !fromFile) return;
+      isProcessingScan = true;
+
       let parsed = null;
       try {
         parsed = JSON.parse(decodedText);
       } catch (e) {
-        // Jika QR hanya berisi string NIK atau format pipe NIK|NAMA|JK|ALAMAT
         const parts = String(decodedText || '').split('|');
         if (parts.length >= 2) {
           parsed = {
@@ -1108,17 +1420,59 @@
         }
       }
 
+      // Jika bukan QR Kartu KDMP yang valid, tampilkan tanda peringatan sebentar lalu lanjut scan
       if (!parsed || (!parsed.nik && !parsed.nama)) {
-        isProcessingScan = false;
-        showToast('Format QR Code tidak dikenali sebagai Kartu KDMP.', 'error');
+        playScanFeedbackSound(false);
+        const invalidOverlay = document.getElementById('qr-invalid-overlay');
+        if (invalidOverlay && !fromFile) {
+          invalidOverlay.classList.remove('hidden');
+          lucide.createIcons();
+          setTimeout(() => {
+            invalidOverlay.classList.add('hidden');
+            isProcessingScan = false;
+          }, 1200);
+        } else {
+          isProcessingScan = false;
+          showToast('Format QR Code tidak dikenali sebagai Kartu KDMP.', 'error');
+        }
         return;
       }
 
       const existing = parsed.nik ? masterAnggota.find(a => a.nik === String(parsed.nik).trim()) : null;
       const personData = existing ? { ...parsed, ...existing } : parsed;
 
-      stopQrScanner();
-      selectPersonToForm(personData, 'Scan QR Kartu');
+      // BERIKAN TANDA BERHASIL TERDETEKSI (Suara Beep + Getar + Overlay Hijau + Nama)
+      playScanFeedbackSound(true);
+
+      if (fromFile) {
+        selectPersonToForm(personData, 'Scan Foto QR');
+        isProcessingScan = false;
+        return;
+      }
+
+      const viewport = document.getElementById('qr-viewport-container');
+      const viewfinderOverlay = document.getElementById('qr-viewfinder-overlay');
+      const successOverlay = document.getElementById('qr-success-overlay');
+      const detectedNameEl = document.getElementById('qr-detected-name');
+      const detectedNikEl = document.getElementById('qr-detected-nik');
+
+      if (viewport) {
+        viewport.classList.remove('border-emerald-400/80');
+        viewport.classList.add('border-emerald-300', 'ring-4', 'ring-emerald-400/60');
+      }
+      if (viewfinderOverlay) viewfinderOverlay.classList.add('hidden');
+      if (detectedNameEl) detectedNameEl.textContent = personData.nama || 'Anggota Terdaftar';
+      if (detectedNikEl) detectedNikEl.textContent = personData.nik ? `NIK: ${personData.nik}` : '';
+      if (successOverlay) {
+        successOverlay.classList.remove('hidden');
+        lucide.createIcons();
+      }
+
+      // Tahan tanda konfirmasi selama 700ms agar terlihat jelas sebelum menutup kamera & mengisi form
+      setTimeout(() => {
+        stopQrScanner();
+        selectPersonToForm(personData, 'Scan QR Kartu');
+      }, 700);
     }
 
     // =========================================================================
@@ -1806,9 +2160,18 @@
       document.getElementById('kk-counter').textContent = `${(person.kk || '').length}/16`;
       document.getElementById('form-mode-subtitle').textContent = `Terisi otomatis via ${metode}`;
 
+      // Sorot hijau sementara pada form pembeli agar pengurus langsung melihat data masuk
+      const formCard = document.getElementById('kasir-form-card');
+      if (formCard) {
+        formCard.classList.add('ring-4', 'ring-emerald-400', 'border-emerald-500');
+        setTimeout(() => {
+          formCard.classList.remove('ring-4', 'ring-emerald-400', 'border-emerald-500');
+        }, 1600);
+      }
+
       clearQuickSearch();
       validateQuotaUI();
-      showToast(`Data ${person.nama} siap diproses (${metode}).`, 'success');
+      showToast(`✓ QR Terbaca: ${person.nama} (${metode})`, 'success');
     }
 
     // =========================================================================
